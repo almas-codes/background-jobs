@@ -5,8 +5,10 @@ using Microsoft.AspNetCore.Routing;
 
 namespace BackgroundJobs.Dashboard;
 
+/// <summary>Maps the dashboard's JSON API and HTML page.</summary>
 public static class DashboardEndpoints
 {
+    /// <summary>Maps the dashboard under <paramref name="basePath"/> (default <c>/jobs</c>).</summary>
     public static IEndpointRouteBuilder MapBackgroundJobsDashboard(
         this IEndpointRouteBuilder endpoints, string basePath = "/jobs")
     {

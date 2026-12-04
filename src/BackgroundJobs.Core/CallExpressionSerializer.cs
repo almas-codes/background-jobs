@@ -10,6 +10,9 @@ namespace BackgroundJobs.Core;
 /// </summary>
 public static class CallExpressionSerializer
 {
+    /// <summary>Captures the type, method, parameter types and argument values of <paramref name="methodCall"/>.</summary>
+    /// <typeparam name="T">The job class the call is made on.</typeparam>
+    /// <exception cref="ArgumentException">The expression is not a single method call.</exception>
     public static JobInvocationData Serialize<T>(Expression<Func<T, Task>> methodCall)
     {
         if (methodCall.Body is not MethodCallExpression call)

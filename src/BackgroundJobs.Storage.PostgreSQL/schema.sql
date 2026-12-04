@@ -1,5 +1,5 @@
--- Run this once before switching to PostgreSQL storage.
--- The partial index on (queue, status, scheduled_at) makes polling extremely fast.
+-- Run this once before switching to PostgreSQL storage (safe to re-run: every statement is IF NOT EXISTS).
+--   psql "$CONNECTION_STRING" -f src/BackgroundJobs.Storage.PostgreSQL/schema.sql
 
 CREATE TABLE IF NOT EXISTS background_jobs (
     id                     TEXT PRIMARY KEY,
@@ -23,11 +23,17 @@ CREATE TABLE IF NOT EXISTS background_jobs (
     lease_expires_at       TIMESTAMPTZ
 );
 
--- Partial index: only indexes rows the worker actually cares about.
--- Makes polling O(log n) even with millions of completed jobs in the table.
+-- Partial index for due work (status 0 = Scheduled, 4 = AwaitingRetry).
+-- Only indexes rows the worker actually cares about, so polling stays fast
+-- even with millions of completed jobs in the table.
 CREATE INDEX IF NOT EXISTS idx_bg_jobs_poll
     ON background_jobs (queue, status, scheduled_at)
     WHERE status IN (0, 4);
+
+-- Partial index for lease re-claim (status 1 = Processing, ordered by lease expiry).
+CREATE INDEX IF NOT EXISTS idx_bg_jobs_lease
+    ON background_jobs (lease_expires_at)
+    WHERE status = 1;
 
 CREATE TABLE IF NOT EXISTS background_jobs_recurring (
     id                     TEXT PRIMARY KEY,

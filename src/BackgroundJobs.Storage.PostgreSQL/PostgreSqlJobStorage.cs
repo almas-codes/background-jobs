@@ -12,6 +12,7 @@ namespace BackgroundJobs.Storage.PostgreSql;
 /// </summary>
 public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStorage
 {
+    /// <inheritdoc />
     public async Task<string> CreateAsync(JobRecord job, CancellationToken ct = default)
     {
         await using var cmd = dataSource.CreateCommand("""
@@ -38,6 +39,7 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
         return result as string ?? job.Id;
     }
 
+    /// <inheritdoc />
     public async Task<JobRecord?> GetAsync(string jobId, CancellationToken ct = default)
     {
         await using var cmd = dataSource.CreateCommand("SELECT * FROM background_jobs WHERE id = @id");
@@ -46,17 +48,21 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
         return await reader.ReadAsync(ct) ? Map(reader) : null;
     }
 
+    /// <inheritdoc />
     public async Task<IReadOnlyList<JobRecord>> ClaimDueJobsAsync(
         string[] queues, int batchSize, string serverId, TimeSpan leaseDuration, CancellationToken ct = default)
     {
         // FOR UPDATE SKIP LOCKED: multiple servers poll the same table with zero contention.
         // Rows locked by another connection are simply skipped — no blocking, no duplicates.
+        // The second branch re-claims orphaned work: Processing rows whose lease has expired.
         await using var cmd = dataSource.CreateCommand("""
             WITH cte AS (
                 SELECT id FROM background_jobs
                 WHERE queue = ANY(@queues)
-                  AND status IN (0, 4)
-                  AND scheduled_at <= now()
+                  AND (
+                        (status IN (0, 4) AND scheduled_at <= now())
+                     OR (status = 1 AND lease_expires_at <= now())
+                  )
                 ORDER BY priority DESC, scheduled_at
                 LIMIT @batchSize
                 FOR UPDATE SKIP LOCKED
@@ -78,6 +84,21 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
         return results;
     }
 
+    /// <inheritdoc />
+    public async Task<bool> RenewLeaseAsync(string jobId, string serverId, TimeSpan leaseDuration, CancellationToken ct = default)
+    {
+        // Matches only while this server still owns the job; zero rows means the lease was lost.
+        await using var cmd = dataSource.CreateCommand("""
+            UPDATE background_jobs SET lease_expires_at = now() + @lease
+            WHERE id = @id AND status = 1 AND claimed_by = @serverId;
+            """);
+        cmd.Parameters.AddWithValue("id",       jobId);
+        cmd.Parameters.AddWithValue("serverId", serverId);
+        cmd.Parameters.AddWithValue("lease",    leaseDuration);
+        return await cmd.ExecuteNonQueryAsync(ct) > 0;
+    }
+
+    /// <inheritdoc />
     public async Task UpdateAsync(JobRecord job, CancellationToken ct = default)
     {
         await using var cmd = dataSource.CreateCommand("""
@@ -100,6 +121,7 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    /// <inheritdoc />
     public async Task<bool> DeleteAsync(string jobId, CancellationToken ct = default)
     {
         await using var cmd = dataSource.CreateCommand("DELETE FROM background_jobs WHERE id = @id");
@@ -107,13 +129,15 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
         return await cmd.ExecuteNonQueryAsync(ct) > 0;
     }
 
+    /// <inheritdoc />
     public async Task MoveToDeadLetterAsync(JobRecord job, CancellationToken ct = default)
     {
         job.Status = JobStatus.DeadLetter;
         await UpdateAsync(job, ct);
     }
 
-    public async Task UpsertRecurringJobAsync(RecurringJobDefinition def, CancellationToken ct = default)
+    /// <inheritdoc />
+    public async Task UpsertRecurringJobAsync(RecurringJobDefinition definition, CancellationToken ct = default)
     {
         await using var cmd = dataSource.CreateCommand("""
             INSERT INTO background_jobs_recurring
@@ -127,18 +151,19 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
                 timezone_id=EXCLUDED.timezone_id,
                 queue=EXCLUDED.queue, next_run_at=EXCLUDED.next_run_at;
             """);
-        cmd.Parameters.AddWithValue("id",         def.Id);
-        cmd.Parameters.AddWithValue("type",       def.TypeName);
-        cmd.Parameters.AddWithValue("method",     def.MethodName);
-        cmd.Parameters.AddWithValue("paramTypes", string.Join('|', def.ParameterTypeNames));
-        cmd.Parameters.AddWithValue("args",       def.ArgumentsJson);
-        cmd.Parameters.AddWithValue("cron",       def.CronExpression);
-        cmd.Parameters.AddWithValue("tz",         def.TimeZoneId);
-        cmd.Parameters.AddWithValue("queue",      def.Queue);
-        cmd.Parameters.AddWithValue("next",       (object?)def.NextRunAt ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("id",         definition.Id);
+        cmd.Parameters.AddWithValue("type",       definition.TypeName);
+        cmd.Parameters.AddWithValue("method",     definition.MethodName);
+        cmd.Parameters.AddWithValue("paramTypes", string.Join('|', definition.ParameterTypeNames));
+        cmd.Parameters.AddWithValue("args",       definition.ArgumentsJson);
+        cmd.Parameters.AddWithValue("cron",       definition.CronExpression);
+        cmd.Parameters.AddWithValue("tz",         definition.TimeZoneId);
+        cmd.Parameters.AddWithValue("queue",      definition.Queue);
+        cmd.Parameters.AddWithValue("next",       (object?)definition.NextRunAt ?? DBNull.Value);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    /// <inheritdoc />
     public async Task RemoveRecurringJobAsync(string recurringJobId, CancellationToken ct = default)
     {
         await using var cmd = dataSource.CreateCommand("DELETE FROM background_jobs_recurring WHERE id = @id");
@@ -146,6 +171,7 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    /// <inheritdoc />
     public async Task<IReadOnlyList<RecurringJobDefinition>> GetDueRecurringJobsAsync(DateTimeOffset now, CancellationToken ct = default)
     {
         await using var cmd = dataSource.CreateCommand(
@@ -172,6 +198,7 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
         return results;
     }
 
+    /// <inheritdoc />
     public async Task UpdateRecurringJobRunAsync(string recurringJobId, DateTimeOffset lastRun, DateTimeOffset nextRun, CancellationToken ct = default)
     {
         await using var cmd = dataSource.CreateCommand(
@@ -182,6 +209,7 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    /// <inheritdoc />
     public async Task<JobStorageStats> GetStatsAsync(CancellationToken ct = default)
     {
         await using var cmd = dataSource.CreateCommand("SELECT status, COUNT(*) FROM background_jobs GROUP BY status");
@@ -195,6 +223,7 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
             counts.GetValueOrDefault(4), counts.GetValueOrDefault(6));
     }
 
+    /// <inheritdoc />
     public async Task<IReadOnlyList<JobRecord>> GetJobsAsync(JobStatus? status, int skip, int take, CancellationToken ct = default)
     {
         var sql = status.HasValue
@@ -225,11 +254,14 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
         MaxRetries         = r.GetInt32(r.GetOrdinal("max_retries")),
         LastError          = r.IsDBNull(r.GetOrdinal("last_error"))  ? null : r.GetString(r.GetOrdinal("last_error")),
         ClaimedBy          = r.IsDBNull(r.GetOrdinal("claimed_by"))  ? null : r.GetString(r.GetOrdinal("claimed_by")),
+        LeaseExpiresAt     = r.IsDBNull(r.GetOrdinal("lease_expires_at")) ? null : r.GetFieldValue<DateTimeOffset>(r.GetOrdinal("lease_expires_at")),
     };
 }
 
+/// <summary>Registers the PostgreSQL storage provider.</summary>
 public static class PostgreSqlStorageExtensions
 {
+    /// <summary>Registers <see cref="PostgreSqlJobStorage"/> on an Npgsql data source built from <paramref name="connectionString"/>.</summary>
     public static BackgroundJobsBuilder UsePostgreSql(
         this BackgroundJobsBuilder builder, string connectionString)
     {

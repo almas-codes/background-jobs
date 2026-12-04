@@ -4,8 +4,10 @@ using Cronos;
 
 namespace BackgroundJobs.Core;
 
+/// <summary>Default <see cref="IRecurringJobManager"/>: stores cron definitions in the job storage.</summary>
 public sealed class RecurringJobManager(IJobStorage storage) : IRecurringJobManager
 {
+    /// <inheritdoc />
     public void AddOrUpdate<T>(string recurringJobId, Expression<Func<T, Task>> methodCall,
         string cronExpression, string timeZoneId = "UTC", string queue = "default")
     {
@@ -30,6 +32,7 @@ public sealed class RecurringJobManager(IJobStorage storage) : IRecurringJobMana
         storage.UpsertRecurringJobAsync(definition).GetAwaiter().GetResult();
     }
 
+    /// <inheritdoc />
     public void RemoveIfExists(string recurringJobId)
         => storage.RemoveRecurringJobAsync(recurringJobId).GetAwaiter().GetResult();
 }

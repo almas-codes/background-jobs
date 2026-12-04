@@ -8,6 +8,7 @@ public static class RetryBackoffCalculator
 {
     private static readonly TimeSpan MaxDelay = TimeSpan.FromMinutes(10);
 
+    /// <summary>Returns the delay before retry number <paramref name="attempt"/>, with jitter applied.</summary>
     public static TimeSpan GetDelay(int attempt)
     {
         var seconds = Math.Min(Math.Pow(2, attempt), MaxDelay.TotalSeconds);

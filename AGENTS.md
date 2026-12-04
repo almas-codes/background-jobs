@@ -22,7 +22,7 @@ retries with backoff, idempotency keys, dead-lettering, cooperative cancellation
 | `src/BackgroundJobs.Storage.PostgreSQL/` | `PostgreSqlJobStorage` (raw Npgsql, `FOR UPDATE SKIP LOCKED`) + `UsePostgreSql()`; `schema.sql` must be applied manually. |
 | `src/BackgroundJobs.Dashboard/` | `MapBackgroundJobsDashboard()` Minimal API endpoints + inline HTML page. |
 | `samples/BackgroundJobs.Sample.WebApi/` | Runnable demo app (InMemory storage, dashboard at `/jobs`, sample jobs in `Jobs/`). |
-| `tests/BackgroundJobs.Tests/` | xUnit tests (currently only `InMemoryStorageTests.cs`). |
+| `tests/BackgroundJobs.Tests/` | xUnit tests: `InMemoryStorageTests` (store rules), `LeaseReclaimContract` run by `InMemoryLeaseReclaimTests` and `PostgreSqlLeaseReclaimTests`, `PostgreSqlSchemaTests`, `WorkerStartupTests` (DI, server id, end-to-end worker run). `PostgreSqlTestDatabase` creates and drops a throwaway DB. |
 
 Dependency direction: `Abstractions` <- `Core` <- `Storage.*`; `Dashboard` -> `Abstractions` only;
 `Sample` -> Core, both storages, Dashboard; `Tests` -> Core, Storage.InMemory. `Abstractions` must not depend on `Core`.
@@ -31,15 +31,17 @@ Note: the PostgreSQL folder is `BackgroundJobs.Storage.PostgreSQL` but the cspro
 (`BackgroundJobs.Storage.PostgreSql.csproj`). Paths in `.slnx` and `ProjectReference`s must match this casing exactly.
 
 ## Commands (run from repo root)
-- Build: `dotnet build BackgroundJobs.slnx` (verified: 0 errors, ~184 analyzer/CS1591 warnings).
-- Test: `dotnet test BackgroundJobs.slnx` (verified: 7/7 pass).
-- Single test: `dotnet test tests/BackgroundJobs.Tests --filter "FullyQualifiedName~Idempotency"`.
+- Build: `dotnet build BackgroundJobs.slnx` (verified: 0 errors, 0 warnings; was 184 before the warning cleanup).
+- Test: `dotnet test BackgroundJobs.slnx` (verified: 26/26 pass; PostgreSQL tests pass vacuously without `BACKGROUNDJOBS_PG_ADMIN`).
+- PostgreSQL tests: set `BACKGROUNDJOBS_PG_ADMIN` to an admin connection string (never write the password into a file);
+  exclude them with `--filter "Category!=PostgreSQL"`.
+- Single test: `dotnet test tests/BackgroundJobs.Tests --filter "FullyQualifiedName~IdempotencyKey"`.
 - Run sample: `dotnet run --project samples/BackgroundJobs.Sample.WebApi` (launch profile URL `http://localhost:5180`,
   dashboard at `/jobs`; verified starting).
 - Format check: `dotnet format BackgroundJobs.slnx --verify-no-changes` (runs; currently reports existing diffs/warnings,
   so do not mass-reformat).
 - Benchmarks / lint config: none in repo.
-- PostgreSQL: `psql "$CONNECTION_STRING" -f src/BackgroundJobs.Storage.PostgreSQL/schema.sql` (unverified; no DB in repo).
+- PostgreSQL schema (verified against local server, idempotent): `psql "$CONNECTION_STRING" -v ON_ERROR_STOP=1 -f src/BackgroundJobs.Storage.PostgreSQL/schema.sql`.
 
 ## Architecture and job flow
 1. Enqueue: `BackgroundJobClient.EnqueueAsync` (`src/BackgroundJobs.Core/BackgroundJobClient.cs`) calls
@@ -48,10 +50,13 @@ Note: the PostgreSQL folder is `BackgroundJobs.Storage.PostgreSQL` but the cspro
    `IJobStorage.CreateAsync`. Sync `Enqueue`, `Delete`, `Requeue` wrap async calls with `.GetAwaiter().GetResult()`.
 2. Poll: `BackgroundJobServerHostedService` (a `BackgroundService`) ticks on `PeriodicTimer(PollingInterval)`; each tick
    runs `DispatchDueJobsAsync` then `ProcessRecurringJobsAsync`.
-3. Claim: `IJobStorage.ClaimDueJobsAsync(queues, batchSize, serverId, lease)` must be atomic; it returns jobs with
-   status `Scheduled`/`AwaitingRetry`, `ScheduledAt <= now`, ordered priority desc then `ScheduledAt`, marked `Processing`.
+3. Claim: `IJobStorage.ClaimDueJobsAsync(queues, batchSize, serverId, lease)` must be atomic; it returns jobs that are either
+   `Scheduled`/`AwaitingRetry` with `ScheduledAt <= now`, or `Processing` with `LeaseExpiresAt <= now` (re-claim of orphans).
+   Claimed jobs are marked `Processing`, `ClaimedBy = serverId`, `LeaseExpiresAt = now + lease`; ordered priority desc, `ScheduledAt`.
 4. Dispatch: a global `SemaphoreSlim(WorkerCount)` plus per-queue semaphores (`QueueConcurrencyLimits`) gate execution;
-   jobs run fire-and-forget (`_ = ExecuteJobAsync(...)`).
+   jobs run fire-and-forget (`_ = ExecuteJobAsync(...)`). A claimed job with no free slot is released back to `Scheduled`.
+   While a job runs, `RenewLeaseWhileRunningAsync` calls `IJobStorage.RenewLeaseAsync` every `LeaseDuration / 3`; if renewal
+   is refused (another worker re-claimed the job) it logs and stops renewing.
 5. Execute: `JobActivator` creates a DI scope, resolves the type via `ActivatorUtilities.GetServiceOrCreateInstance`, finds
    the method by name + parameter types, deserializes args, injects the live `CancellationToken`, awaits the `Task`.
 6. Outcome: success -> `Succeeded`; cancelled via `IJobClient.Cancel` (`JobCancellationRegistry`) -> `Deleted`;
@@ -70,19 +75,23 @@ DI (`ServiceCollectionExtensions.AddBackgroundJobs`): singletons for `JobActivat
 - File-scoped namespaces matching project name; one main type per file; `sealed` classes; primary constructors for DI.
 - Public API uses `CancellationToken ct = default`; job methods name it `cancellationToken`.
 - Async methods end in `Async`; `BackgroundJobClient` and `JobActivator` use `ConfigureAwait(false)` (the hosted service does not).
-- Structured logging with message templates (`{JobId}`); no `LoggerMessage` source generators yet (CA1848 warnings).
+- Structured logging with message templates (`{JobId}`) via `[LoggerMessage]` partial methods (CA1848/CA1873 clean).
+  Do not pass computed values such as `string.Join` into log calls (CA1873).
 - Storage/extension methods: `Use<Provider>(this BackgroundJobsBuilder)` registering `IJobStorage` as singleton,
   defined as a static class in the same file as the provider.
 - Aligned `=` in object initializers is the house style.
-- Tests: xUnit `[Fact]`, `Method_expected_behavior` snake-ish names, FluentAssertions `.Should()`, a private
-  `MakeJob(...)` factory; storage tested directly without the host.
+- Tests: xUnit `[Fact]`, `MethodExpectedBehavior` names (no underscores: CA1707), FluentAssertions `.Should()`,
+  `TestJobs.Make(...)` factory; storage tested directly without the host. Shared store rules go in an abstract contract
+  class (`LeaseReclaimContract`) that each store's test class inherits. Test project has `GenerateDocumentationFile=false`.
+- Public API members are documented with `<summary>` (CS1591 must stay at 0). Do not add `#pragma` or blanket NoWarn.
 - Jobs are plain classes (no base type/attributes) with an `async Task` method, registered `AddScoped<TJob>()`.
 
 ## Where to change X
 - New job type (sample): add a class to `samples/BackgroundJobs.Sample.WebApi/Jobs/`, register `AddScoped<T>()` in
   `Program.cs`, enqueue via `IJobClient` from an endpoint.
 - New storage provider: new project `src/BackgroundJobs.Storage.<Name>/` referencing Abstractions + Core, implement all
-  12 `IJobStorage` members (claim must be atomic), add `Use<Name>()` extension, add to `BackgroundJobs.slnx`.
+  13 `IJobStorage` members (claim must be atomic and re-claim expired leases; `RenewLeaseAsync` must refuse a non-owner),
+  add `Use<Name>()` extension, add to `BackgroundJobs.slnx`, and run the contract tests against it.
 - New column / JobRecord field: `src/BackgroundJobs.Abstractions/JobRecord.cs`, then `InMemoryJobStorage`,
   `PostgreSqlJobStorage` (INSERT, `Map`, update SQL) and `schema.sql`.
 - New server option: `BackgroundJobServerOptions.cs`, consumed in `BackgroundJobServerHostedService.cs`.
@@ -91,16 +100,21 @@ DI (`ServiceCollectionExtensions.AddBackgroundJobs`): singletons for `JobActivat
 - New test: add `[Fact]` methods to `tests/BackgroundJobs.Tests/` (new file per area is fine).
 
 ## Known issues (observed, not fixed)
-- Lease expiry is recorded but never used: claims only pick status 0/4, so `Processing` jobs orphaned by a crash are not
-  re-claimed (README notes this is not implemented yet). `JobStatus.Failed` is never assigned.
-- PostgreSQL `Map` does not read `created_at`, `started_at`, `completed_at`, `recurring_job_id`, `idempotency_key`,
-  `lease_expires_at`.
-- No tests cover Core execution, PostgreSQL, Dashboard or recurring jobs.
+- Execution is at-least-once: a worker that stalls past its lease can run alongside the re-claiming worker, and its final
+  `UpdateAsync` can overwrite the other's status. There is no fencing token.
+- A re-claim does not increment `RetryCount`, so a job that crashes its worker every time is re-run without limit.
+- `JobStatus.Failed` is never assigned.
+- PostgreSQL `Map` does not read `created_at`, `started_at`, `completed_at`, `recurring_job_id`, `idempotency_key`.
+- Not tested: Dashboard endpoints, recurring-job scheduling, and failure/dead-letter paths through the running worker.
 
 ## Guardrails
 - Do not commit `bin/`, `obj/`, `.vs/`, `*.user` (all gitignored, including the untracked root `bin/` and `obj/`).
 - Keep package versions in `Directory.Packages.props` only; csproj `PackageReference`s have no `Version`.
 - Treat everything in `BackgroundJobs.Abstractions` (interfaces, `JobRecord` shape, enum numeric values) as public API;
   enum ints are persisted in PostgreSQL and the dashboard JS indexes them by value.
-- Keep `schema.sql` in sync with `PostgreSqlJobStorage` SQL and with the `WHERE status IN (0, 4)` partial index.
-- Before finishing: `dotnet build BackgroundJobs.slnx` (no new errors) and `dotnet test BackgroundJobs.slnx` (all green).
+- Keep `schema.sql` in sync with `PostgreSqlJobStorage` SQL and with both partial indexes: `idx_bg_jobs_poll`
+  (`WHERE status IN (0, 4)`, due work) and `idx_bg_jobs_lease` (`WHERE status = 1`, re-claim).
+- Adding an `IJobStorage` member is a breaking change for custom providers (`RenewLeaseAsync` was added this way).
+- Package changes this round: `Microsoft.Extensions.DependencyInjection` 9.0.0 added as a test-only reference (version in
+  `Directory.Packages.props`). `Xunit.Sdk.SkipException` is not used: xUnit 2.9 has no dynamic skip, so PostgreSQL tests return early.
+- Before finishing: `dotnet build BackgroundJobs.slnx` (0 errors, 0 warnings) and `dotnet test BackgroundJobs.slnx` (all green).

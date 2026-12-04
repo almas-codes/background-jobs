@@ -10,6 +10,7 @@ namespace BackgroundJobs.Core;
 /// </summary>
 public sealed class JobActivator(IServiceScopeFactory scopeFactory)
 {
+    /// <summary>Runs the job described by <paramref name="job"/> in a fresh DI scope and awaits its task.</summary>
     public async Task ExecuteAsync(JobRecord job, CancellationToken cancellationToken)
     {
         var type     = Type.GetType(job.TypeName, throwOnError: true)!;

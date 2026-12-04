@@ -3,14 +3,17 @@ using BackgroundJobs.Abstractions;
 
 namespace BackgroundJobs.Core;
 
+/// <summary>Default <see cref="IJobClient"/>: serializes the call expression and stores a <see cref="JobRecord"/>.</summary>
 public sealed class BackgroundJobClient(IJobStorage storage, JobCancellationRegistry cancellations) : IJobClient
 {
+    /// <inheritdoc />
     public string Enqueue<T>(Expression<Func<T, Task>> methodCall, TimeSpan? delay = null,
         DateTimeOffset? enqueueAt = null, JobPriority priority = JobPriority.Normal,
         string queue = "default", int? maxRetries = null, string? idempotencyKey = null)
         => EnqueueAsync(methodCall, delay, enqueueAt, priority, queue, maxRetries, idempotencyKey)
             .GetAwaiter().GetResult();
 
+    /// <inheritdoc />
     public async Task<string> EnqueueAsync<T>(Expression<Func<T, Task>> methodCall, TimeSpan? delay = null,
         DateTimeOffset? enqueueAt = null, JobPriority priority = JobPriority.Normal,
         string queue = "default", int? maxRetries = null, string? idempotencyKey = null,
@@ -37,8 +40,10 @@ public sealed class BackgroundJobClient(IJobStorage storage, JobCancellationRegi
         return id;
     }
 
+    /// <inheritdoc />
     public bool Delete(string jobId) => storage.DeleteAsync(jobId).GetAwaiter().GetResult();
 
+    /// <inheritdoc />
     public bool Requeue(string jobId)
     {
         var job = storage.GetAsync(jobId).GetAwaiter().GetResult();
@@ -50,5 +55,6 @@ public sealed class BackgroundJobClient(IJobStorage storage, JobCancellationRegi
         return true;
     }
 
+    /// <inheritdoc />
     public bool Cancel(string jobId) => cancellations.TryCancel(jobId);
 }

@@ -4,10 +4,13 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace BackgroundJobs.Core;
 
+/// <summary>Fluent builder passed to <c>AddBackgroundJobs</c> so storage providers can register themselves.</summary>
 public sealed class BackgroundJobsBuilder(IServiceCollection services)
 {
+    /// <summary>The application's service collection.</summary>
     public IServiceCollection Services { get; } = services;
 
+    /// <summary>Sets the worker options (queues, worker count, polling interval, lease duration).</summary>
     public BackgroundJobsBuilder Configure(Action<BackgroundJobServerOptions> configure)
     {
         Services.Configure(configure);
@@ -15,6 +18,7 @@ public sealed class BackgroundJobsBuilder(IServiceCollection services)
     }
 }
 
+/// <summary>Extension methods that register the job engine.</summary>
 public static class ServiceCollectionExtensions
 {
     /// <summary>
