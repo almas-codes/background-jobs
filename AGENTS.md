@@ -22,7 +22,7 @@ retries with backoff, idempotency keys, dead-lettering, cooperative cancellation
 | `src/BackgroundJobs.Storage.PostgreSQL/` | `PostgreSqlJobStorage` (raw Npgsql, `FOR UPDATE SKIP LOCKED`) + `UsePostgreSql()`; `schema.sql` must be applied manually. |
 | `src/BackgroundJobs.Dashboard/` | `MapBackgroundJobsDashboard()` Minimal API endpoints + inline HTML page. |
 | `samples/BackgroundJobs.Sample.WebApi/` | Runnable demo app (InMemory storage, dashboard at `/jobs`, sample jobs in `Jobs/`). |
-| `tests/BackgroundJobs.Tests/` | xUnit tests: `InMemoryStorageTests` (store rules), `LeaseReclaimContract` run by `InMemoryLeaseReclaimTests` and `PostgreSqlLeaseReclaimTests`, `PostgreSqlSchemaTests`, `WorkerStartupTests` (DI, server id, end-to-end worker run). `PostgreSqlTestDatabase` creates and drops a throwaway DB. |
+| `tests/BackgroundJobs.Tests/` | xUnit tests: `InMemoryStorageTests` (store rules), `StoreContract` run by `InMemoryLeaseReclaimTests` and `PostgreSqlLeaseReclaimTests`, `PostgreSqlSchemaTests`, `WorkerStartupTests` (DI, server id, end-to-end worker run). `PostgreSqlTestDatabase` creates and drops a throwaway DB. |
 
 Dependency direction: `Abstractions` <- `Core` <- `Storage.*`; `Dashboard` -> `Abstractions` only;
 `Sample` -> Core, both storages, Dashboard; `Tests` -> Core, Storage.InMemory. `Abstractions` must not depend on `Core`.
@@ -32,7 +32,7 @@ Note: the PostgreSQL folder is `BackgroundJobs.Storage.PostgreSQL` but the cspro
 
 ## Commands (run from repo root)
 - Build: `dotnet build BackgroundJobs.slnx` (verified: 0 errors, 0 warnings; was 184 before the warning cleanup).
-- Test: `dotnet test BackgroundJobs.slnx` (verified: 26/26 pass; PostgreSQL tests pass vacuously without `BACKGROUNDJOBS_PG_ADMIN`).
+- Test: `dotnet test BackgroundJobs.slnx` (verified: 30/30 pass; PostgreSQL tests pass vacuously without `BACKGROUNDJOBS_PG_ADMIN`).
 - PostgreSQL tests: set `BACKGROUNDJOBS_PG_ADMIN` to an admin connection string (never write the password into a file);
   exclude them with `--filter "Category!=PostgreSQL"`.
 - Single test: `dotnet test tests/BackgroundJobs.Tests --filter "FullyQualifiedName~IdempotencyKey"`.
@@ -82,7 +82,7 @@ DI (`ServiceCollectionExtensions.AddBackgroundJobs`): singletons for `JobActivat
 - Aligned `=` in object initializers is the house style.
 - Tests: xUnit `[Fact]`, `MethodExpectedBehavior` names (no underscores: CA1707), FluentAssertions `.Should()`,
   `TestJobs.Make(...)` factory; storage tested directly without the host. Shared store rules go in an abstract contract
-  class (`LeaseReclaimContract`) that each store's test class inherits. Test project has `GenerateDocumentationFile=false`.
+  class (`StoreContract`) that each store's test class inherits. Test project has `GenerateDocumentationFile=false`.
 - Public API members are documented with `<summary>` (CS1591 must stay at 0). Do not add `#pragma` or blanket NoWarn.
 - Jobs are plain classes (no base type/attributes) with an `async Task` method, registered `AddScoped<TJob>()`.
 
@@ -90,7 +90,7 @@ DI (`ServiceCollectionExtensions.AddBackgroundJobs`): singletons for `JobActivat
 - New job type (sample): add a class to `samples/BackgroundJobs.Sample.WebApi/Jobs/`, register `AddScoped<T>()` in
   `Program.cs`, enqueue via `IJobClient` from an endpoint.
 - New storage provider: new project `src/BackgroundJobs.Storage.<Name>/` referencing Abstractions + Core, implement all
-  13 `IJobStorage` members (claim must be atomic and re-claim expired leases; `RenewLeaseAsync` must refuse a non-owner),
+  14 `IJobStorage` members (claim must be atomic and re-claim expired leases; `RenewLeaseAsync` must refuse a non-owner),
   add `Use<Name>()` extension, add to `BackgroundJobs.slnx`, and run the contract tests against it.
 - New column / JobRecord field: `src/BackgroundJobs.Abstractions/JobRecord.cs`, then `InMemoryJobStorage`,
   `PostgreSqlJobStorage` (INSERT, `Map`, update SQL) and `schema.sql`.
@@ -114,6 +114,8 @@ DI (`ServiceCollectionExtensions.AddBackgroundJobs`): singletons for `JobActivat
   enum ints are persisted in PostgreSQL and the dashboard JS indexes them by value.
 - Keep `schema.sql` in sync with `PostgreSqlJobStorage` SQL and with both partial indexes: `idx_bg_jobs_poll`
   (`WHERE status IN (0, 4)`, due work) and `idx_bg_jobs_lease` (`WHERE status = 1`, re-claim).
+- `TryClaimRecurringRunAsync` is the atomic claim for cron runs (the worker creates a job only after it wins the claim).
+- PostgreSQL `CreateAsync` returns the existing job id on an idempotency-key conflict (was returning a new unused id).
 - Adding an `IJobStorage` member is a breaking change for custom providers (`RenewLeaseAsync` was added this way).
 - Package changes this round: `Microsoft.Extensions.DependencyInjection` 9.0.0 added as a test-only reference (version in
   `Directory.Packages.props`). `Xunit.Sdk.SkipException` is not used: xUnit 2.9 has no dynamic skip, so PostgreSQL tests return early.

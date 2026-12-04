@@ -189,6 +189,10 @@ public sealed partial class BackgroundJobServerHostedService(
             var tz   = TimeZoneInfo.FindSystemTimeZoneById(def.TimeZoneId);
             var next = cron.GetNextOccurrence(now, tz) ?? now.AddMinutes(1);
 
+            // Claim the run first. With several servers polling, only the one whose update matches
+            // creates the job; the others see it is no longer due and skip it.
+            if (!await storage.TryClaimRecurringRunAsync(def.Id, now, next, stoppingToken)) continue;
+
             await storage.CreateAsync(new JobRecord
             {
                 TypeName           = def.TypeName,
@@ -200,7 +204,6 @@ public sealed partial class BackgroundJobServerHostedService(
                 ScheduledAt        = now
             }, stoppingToken);
 
-            await storage.UpdateRecurringJobRunAsync(def.Id, now, next, stoppingToken);
             LogRecurringTriggered(logger, def.Id, next);
         }
     }

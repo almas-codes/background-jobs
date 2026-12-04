@@ -8,7 +8,7 @@ namespace BackgroundJobs.Tests;
 /// Lease rules every <see cref="IJobStorage"/> must satisfy. Concrete classes supply the store
 /// (in-memory, PostgreSQL) and inherit these tests unchanged.
 /// </summary>
-public abstract class LeaseReclaimContract
+public abstract class StoreContract
 {
     /// <summary>The store under test. Each test instance gets a fresh store.</summary>
     protected abstract IJobStorage? Store { get; }
@@ -115,5 +115,43 @@ public abstract class LeaseReclaimContract
         var ids = batches.SelectMany(b => b).Select(j => j.Id).ToList();
         ids.Should().HaveCount(20);
         ids.Should().OnlyHaveUniqueItems("two workers must never hold the same job");
+    }
+
+    /// <summary>Enqueuing again with the same idempotency key returns the first job's id.</summary>
+    [Fact]
+    public async Task IdempotencyKeyReturnsExistingJobId()
+    {
+        var storage = Store;
+        if (storage is null) return;
+        var key = $"key-{Guid.NewGuid():N}";
+        var first = await storage.CreateAsync(TestJobs.Make(DateTimeOffset.UtcNow, idempotencyKey: key));
+
+        var second = await storage.CreateAsync(TestJobs.Make(DateTimeOffset.UtcNow, idempotencyKey: key));
+
+        second.Should().Be(first);
+    }
+
+    /// <summary>Several servers see the same due recurring job; exactly one may claim the run.</summary>
+    [Fact]
+    public async Task ConcurrentRecurringClaimsHaveOneWinner()
+    {
+        var storage = Store;
+        if (storage is null) return;
+        await storage.UpsertRecurringJobAsync(new RecurringJobDefinition
+        {
+            Id                 = "nightly",
+            TypeName           = typeof(object).AssemblyQualifiedName!,
+            MethodName         = "ToString",
+            ParameterTypeNames = [],
+            ArgumentsJson      = "[]",
+            CronExpression     = "0 2 * * *"
+        });
+        var now  = DateTimeOffset.UtcNow;
+        var next = now.AddDays(1);
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ =>
+            storage.TryClaimRecurringRunAsync("nightly", now, next)));
+
+        results.Count(won => won).Should().Be(1);
     }
 }

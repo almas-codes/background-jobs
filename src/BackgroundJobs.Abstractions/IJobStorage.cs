@@ -50,6 +50,13 @@ public interface IJobStorage
     /// <summary>Records that a recurring job ran and when it runs next.</summary>
     Task UpdateRecurringJobRunAsync(string recurringJobId, DateTimeOffset lastRun, DateTimeOffset nextRun, CancellationToken ct = default);
 
+    /// <summary>
+    /// Atomically claims one run of a recurring job: succeeds only if it is still due at <paramref name="now"/>
+    /// (next run null or at/before now), and then records <paramref name="now"/> as the last run and
+    /// <paramref name="nextRun"/> as the next. Exactly one of several concurrent callers gets <c>true</c>.
+    /// </summary>
+    Task<bool> TryClaimRecurringRunAsync(string recurringJobId, DateTimeOffset now, DateTimeOffset nextRun, CancellationToken ct = default);
+
     /// <summary>Returns job counts grouped by status.</summary>
     Task<JobStorageStats> GetStatsAsync(CancellationToken ct = default);
 

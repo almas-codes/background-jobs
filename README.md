@@ -1,42 +1,63 @@
-﻿# BackgroundJobs.NET
+﻿# background-jobs: a small, readable job runner for .NET
 
-The small, readable teaching version of a job runner: the smallest correct implementation, with each concept in one file. It is built for .NET 10 and works as a real library too.
+**background-jobs** is a small, readable background job runner for ASP.NET Core and .NET 10. You enqueue strongly typed method calls, and a hosted worker runs them with delays, cron schedules, retries with backoff, dead-lettering, and leases that let another worker take over a job if its worker dies. It stores jobs in memory for development or in PostgreSQL for production.
 
-I got tired of Hangfire's SQL Server lock-in and the XML config nightmare in Quartz.NET. So I built this — a strongly-typed, provider-agnostic background job system that you can drop into any ASP.NET Core app and be running jobs in under five minutes.
+[![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4.svg)](https://dotnet.microsoft.com/)
 
-## What you get
+> **How this differs from [DotnetJobKit](https://github.com/almas-codes/DotnetJobKit):** DotnetJobKit is the fuller, production-oriented library (MIT licensed, with transactional enqueue and more storage providers). This repository is its minimal teaching version: the smallest correct job runner, with each concept in one file. Read it to understand how a job queue works, or use it when you want a small codebase you can fully read.
 
-| Feature | Details |
-|---|---|
-| Fire-and-forget jobs | `jobs.Enqueue<T>(x => x.DoWork())` |
-| Delayed jobs | `delay: TimeSpan.FromMinutes(5)` |
-| Cron recurring jobs | Full cron syntax via Cronos |
-| Retry with exponential backoff + jitter | Auto-configured, never storms |
-| Cooperative cancellation | Jobs observe `CancellationToken`, cancel cleanly |
-| Priority queues | Low / Normal / High / Critical |
-| Per-queue concurrency limits | `options.QueueConcurrencyLimits["critical"] = 2` |
-| Idempotency keys | Safe for webhook retries |
-| Dead-letter queue | Permanently failed jobs saved for inspection |
-| Built-in real-time dashboard | No extra package — open `/jobs` |
-| OpenTelemetry traces + metrics | Wire into Prometheus/Grafana with two lines |
-| Pluggable storage | InMemory → PostgreSQL → SQL Server / MySQL / Redis |
+## Features
 
-## Solution layout
+- **Typed enqueue**: `jobs.Enqueue<T>(x => x.ExecuteAsync(...))` serializes the call; no string keys or base classes.
+- **Delayed and scheduled jobs**: `delay:` or `enqueueAt:`.
+- **Cron recurring jobs**: standard cron expressions with a time zone (via Cronos). Each occurrence is claimed once, even with several servers.
+- **Retries with exponential backoff and jitter**: 2^n seconds, capped at 10 minutes, plus up to 30% jitter.
+- **Dead-letter state**: a job that fails more than `MaxRetries` times is kept for inspection.
+- **Leases and crash recovery**: a running job renews its lease; if its worker dies, another worker re-claims the job after the lease expires.
+- **Priorities and queue limits**: `Low`, `Normal`, `High`, `Critical`, plus per-queue concurrency limits.
+- **Idempotency keys**: enqueuing twice with the same key returns the first job's id.
+- **Cooperative cancellation**: `IJobClient.Cancel` signals the running job's `CancellationToken`.
+- **Dashboard**: a minimal page at `/jobs` that refreshes every 2 seconds, with requeue, cancel, and delete actions.
+- **OpenTelemetry**: a `job.execute` activity source and counters and a histogram under the `BackgroundJobs` meter.
+- **Storage**: in-memory (development and tests) or PostgreSQL (`FOR UPDATE SKIP LOCKED`).
 
+Not included: other databases (SQL Server, MySQL, Redis), transactional enqueue, and dashboard authentication (add `.RequireAuthorization()` yourself).
+
+## Why it is small
+
+- **About 1,500 lines of source** across five library projects, including the dashboard. You can read the whole engine in an afternoon.
+- **One concept per file.** The job, the store contract, the claim, the lease, the attempt, the retry, and the dead letter each have a home (see [Concepts](#concepts)).
+- **One worker loop.** [`BackgroundJobServerHostedService.cs`](src/BackgroundJobs.Core/BackgroundJobServerHostedService.cs) polls, claims, dispatches, retries, and schedules recurring jobs. There is no plugin system between those steps.
+- **The store contract is the only extension point.** [`IJobStorage`](src/BackgroundJobs.Abstractions/IJobStorage.cs) has 14 members. Claiming is atomic and expired leases are re-claimed; everything else is shared code.
+- **No magic.** Jobs are plain classes with an `async Task` method, resolved from dependency injection. There are no attributes, base types, or code generation.
+
+## Quick start
+
+Clone the repository, then run the sample (it uses in-memory storage and needs no database):
+
+```powershell
+git clone https://github.com/almas-codes/background-jobs
+cd background-jobs
+dotnet run --project samples/BackgroundJobs.Sample.WebApi
 ```
-BackgroundJobs.slnx
-Directory.Build.props              (.NET 10, nullable, analyzers)
-src/
-  BackgroundJobs.Abstractions/     interfaces + models — zero dependencies
-  BackgroundJobs.Core/             engine, worker, client, DI extensions
-  BackgroundJobs.Storage.InMemory/ thread-safe in-memory provider
-  BackgroundJobs.Storage.PostgreSQL/ FOR UPDATE SKIP LOCKED, raw Npgsql
-  BackgroundJobs.Dashboard/        Minimal API endpoints + inline HTML
-samples/
-  BackgroundJobs.Sample.WebApi/    runnable demo — clone and F5
-tests/
-  BackgroundJobs.Tests/            xUnit + FluentAssertions (see "Running the tests")
+
+The sample listens on `http://localhost:5180`. Open **http://localhost:5180/jobs** for the dashboard, then try:
+
+```powershell
+# Welcome email with a 5-second delay; repeating the call returns the same job id
+curl.exe -X POST http://localhost:5180/users/alice/welcome-email
+
+# High-priority instant email
+curl.exe -X POST http://localhost:5180/users/alice/instant-email
+
+# Register a daily report at 06:00 UTC
+curl.exe -X POST http://localhost:5180/reports/daily
+
+# Watch a job fail, retry, and dead-letter
+curl.exe -X POST http://localhost:5180/demo/failing-job
 ```
+
+These four calls were run against the sample and returned `202` or `200` as shown.
 
 ## Concepts
 
@@ -62,166 +83,116 @@ Each concept lives in one file. Read them in this order.
 - Execution is **at-least-once**. If a worker stalls past its lease, another worker may run the job while the first is still running, and the first worker's final status write can overwrite the second's. Make job bodies idempotent.
 - A re-claim does not count as a failed attempt, so a job that kills its worker on every run is re-run without limit. There is no poison-job limit yet.
 
-## Quick start — clone and run
+## Example
 
-```bash
-git clone https://github.com/almas-codes/background-jobs
-cd background-jobs/samples/BackgroundJobs.Sample.WebApi
-dotnet run
-```
-
-Open **http://localhost:5180/jobs** — live dashboard, auto-refreshing every 2 seconds.
-
-Then try:
-
-```bash
-# Queue a welcome email with a 5-second delay (idempotent)
-curl -X POST http://localhost:5180/users/alice/welcome-email
-
-# High-priority instant email
-curl -X POST http://localhost:5180/users/alice/instant-email
-
-# Schedule a daily report at 06:00 UTC
-curl -X POST http://localhost:5180/reports/daily
-
-# Watch retry → dead-letter in action
-curl -X POST http://localhost:5180/demo/failing-job
-```
-
-## Setup in your own app
+A job is a plain class. This is the sample's `EmailJob`, abridged from [EmailJob.cs](samples/BackgroundJobs.Sample.WebApi/Jobs/EmailJob.cs):
 
 ```csharp
-// Program.cs
-builder.Services.AddBackgroundJobs(jobs =>
+public sealed class EmailJob(ILogger<EmailJob> logger)
 {
-    jobs.UseInMemoryStorage(); // or .UsePostgreSql("...")
-
-    jobs.Configure(options =>
+    public async Task ExecuteAsync(string userId, CancellationToken cancellationToken)
     {
-        options.WorkerCount   = 8;
-        options.Queues        = ["default", "emails", "critical"];
-        options.QueueConcurrencyLimits["critical"] = 2;
-    });
-});
-
-// Dashboard (optional)
-app.MapBackgroundJobsDashboard("/jobs");
-```
-
-## How to add a new job
-
-A job is a plain C# class with an `async Task` method. No base class. No interface. No attributes.
-
-**Step 1 — create the class:**
-
-```csharp
-public sealed class ResizeImageJob(ILogger<ResizeImageJob> logger, IImageService images)
-{
-    public async Task ExecuteAsync(string imageId, int width, CancellationToken cancellationToken)
-    {
-        logger.LogInformation("Resizing {ImageId}...", imageId);
-        await images.ResizeAsync(imageId, width, cancellationToken);
+        // ... send the email ...
+        await Task.Delay(1500, cancellationToken);
     }
 }
 ```
 
-**Step 2 — register it:**
+Register it and enqueue it. The sample [Program.cs](samples/BackgroundJobs.Sample.WebApi/Program.cs) does the same, with a different setup:
 
 ```csharp
-builder.Services.AddScoped<ResizeImageJob>();
-builder.Services.AddScoped<IImageService, ImageService>();
+builder.Services.AddBackgroundJobs(jobs =>
+{
+    jobs.UseInMemoryStorage();
+    jobs.Configure(o => o.Queues = ["default", "emails", "critical"]);
+});
+builder.Services.AddScoped<EmailJob>();
+
+// later, in an endpoint or service that has IJobClient:
+var jobId = jobs.Enqueue<EmailJob>(
+    x => x.ExecuteAsync(userId, CancellationToken.None),
+    delay: TimeSpan.FromSeconds(5),
+    queue: "emails",
+    idempotencyKey: $"welcome-{userId}");
 ```
 
-**Step 3 — enqueue from anywhere:**
+For a cron job, call `IRecurringJobManager.AddOrUpdate<EmailJob>("nightly", x => x.ExecuteAsync("all", CancellationToken.None), "0 2 * * *")` once at startup.
 
-```csharp
-// Fire-and-forget
-jobs.Enqueue<ResizeImageJob>(x => x.ExecuteAsync(imageId, 800, CancellationToken.None));
+## PostgreSQL setup
 
-// Delayed
-jobs.Enqueue<ResizeImageJob>(
-    x => x.ExecuteAsync(imageId, 800, CancellationToken.None),
-    delay: TimeSpan.FromSeconds(10));
+Verified against PostgreSQL 17 on localhost, using a throwaway database.
 
-// Scheduled to a precise timestamp
-await jobs.EnqueueAsync<ResizeImageJob>(
-    x => x.ExecuteAsync(imageId, 800, CancellationToken.None),
-    enqueueAt: DateTimeOffset.UtcNow.AddHours(2));
+1. Create the database and apply the schema. The script is idempotent, so running it again is safe:
 
-// With priority + idempotency key
-jobs.Enqueue<ResizeImageJob>(
-    x => x.ExecuteAsync(imageId, 800, CancellationToken.None),
-    priority: JobPriority.High,
-    idempotencyKey: $"resize-{imageId}");
-```
+   ```powershell
+   $env:PGPASSWORD = "<your-password>"
+   psql -h localhost -U postgres -c "CREATE DATABASE background_jobs"
+   psql -h localhost -U postgres -d background_jobs -v ON_ERROR_STOP=1 -f src/BackgroundJobs.Storage.PostgreSQL/schema.sql
+   ```
 
-**Step 4 — recurring jobs (optional):**
+2. Switch the storage in your `Program.cs`:
 
-```csharp
-// Register once at startup — updates automatically if cron changes
-recurring.AddOrUpdate<ResizeImageJob>(
-    "nightly-cleanup",
-    x => x.ExecuteAsync("all", 150, CancellationToken.None),
-    cronExpression: "0 2 * * *",  // every night at 02:00 UTC
-    timeZoneId: "UTC");
-```
+   ```csharp
+   jobs.UsePostgreSql(builder.Configuration.GetConnectionString("Postgres")!);
+   ```
 
-## Switching to PostgreSQL
+The provider uses `FOR UPDATE SKIP LOCKED`, so several instances can poll the same table without blocking each other. In a verification run, two worker processes shared one table: all 301 jobs ran exactly once, and a job whose worker was killed was re-claimed after its lease expired. See [Testing](#testing).
 
-```bash
-# 1. Run the schema (once)
-psql "$CONNECTION_STRING" -f src/BackgroundJobs.Storage.PostgreSQL/schema.sql
-```
-
-```csharp
-// 2. One-line swap in Program.cs
-jobs.UsePostgreSql(builder.Configuration.GetConnectionString("Postgres")!);
-```
-
-The PostgreSQL provider uses `FOR UPDATE SKIP LOCKED`, so any number of instances can poll the same table without blocking each other. Two workers never hold the same live lease. Execution is at-least-once, as described in [Concepts](#concepts). `schema.sql` is idempotent, so re-running it is safe.
-
-## Running the tests
+## Testing
 
 ```powershell
 dotnet test BackgroundJobs.slnx
 ```
 
-The PostgreSQL tests (category `PostgreSQL`) need an admin connection string. Without one, they return immediately, so they pass without testing anything. To run them, set the variable and each test creates and drops its own throwaway database:
+The 30 tests cover:
+
+- the store rules for in-memory and PostgreSQL: expired leases are re-claimed, live leases are not, renewal extends a lease, only the owner can renew, concurrent claims never return the same job, idempotency keys return the first id, and concurrent recurring claims have one winner;
+- the schema script: it runs twice and creates the lease index;
+- startup: DI wiring, a unique server id, and an end-to-end run of the hosted worker.
+
+The PostgreSQL tests (category `PostgreSQL`) need an admin connection string. Without one they return immediately, so they pass without checking anything. To run them, set the variable; each test creates and drops its own throwaway database:
 
 ```powershell
 $env:BACKGROUNDJOBS_PG_ADMIN = "Host=localhost;Port=5432;Username=postgres;Password=<your-password>"
 dotnet test BackgroundJobs.slnx
 ```
 
-## Writing a custom storage provider
+## FAQ
 
-Implement `IJobStorage` from `BackgroundJobs.Abstractions`. There are 13 methods. Two constraints matter: `ClaimDueJobsAsync` **must** be atomic, and it must re-claim `Processing` jobs whose lease has expired. `RenewLeaseAsync` must refuse renewal when the caller no longer owns the job. Everything else — retry logic, worker concurrency, dashboard, DI — stays untouched.
+**What is the simplest way to run background jobs in .NET?**
+Register the engine with `AddBackgroundJobs(jobs => jobs.UseInMemoryStorage())`, add a job class with an `async Task` method, and call `IJobClient.Enqueue`. The worker runs as a hosted service in the same process. See [Quick start](#quick-start).
 
-```csharp
-public static BackgroundJobsBuilder UseRedis(this BackgroundJobsBuilder builder, string connectionString)
-{
-    builder.Services.AddSingleton<IJobStorage>(new RedisJobStorage(connectionString));
-    return builder;
-}
-```
+**How does a job queue lease work?**
+When a worker claims a job, the store records the worker's id and a `LeaseExpiresAt` time. The worker renews that time every third of `LeaseDuration`. If the worker crashes, renewals stop, the lease expires, and any worker can claim the job again. The rules are in [Concepts](#concepts).
 
-## OpenTelemetry
+**Can two servers run the same job at the same time?**
+Not while the lease is live. The claim is atomic: in memory with a lock, in PostgreSQL with `FOR UPDATE SKIP LOCKED`. Only after a lease expires can another worker take the job, which is why execution is at-least-once. Make job bodies idempotent.
 
-```csharp
-builder.Services.AddOpenTelemetry()
-    .WithTracing(t => t.AddSource(JobDiagnostics.SourceName))
-    .WithMetrics(m => m.AddMeter(JobDiagnostics.SourceName));
-```
+**What happens when a job fails?**
+The attempt count increases and the job waits `2^n` seconds (capped at 10 minutes, with up to 30% jitter) before it runs again. After more than `MaxRetries` failures (default 3) the job moves to the dead-letter state, where the dashboard can show it and `Requeue` can retry it.
 
-Metrics: `background_jobs.enqueued`, `.succeeded`, `.failed`, `.dead_lettered`, `.duration_ms`.
+**How do I run a job every night?**
+Call `IRecurringJobManager.AddOrUpdate<T>(id, call, "0 2 * * *", timeZoneId: "UTC")`. Registering the same id again updates the schedule. Each occurrence is claimed once, even when several servers poll.
 
-## Production checklist
+**Do I need PostgreSQL?**
+No. In-memory storage is the default and needs no setup, but jobs are lost when the process stops. Use PostgreSQL when jobs must survive restarts or when several instances share a queue.
 
-- **Crash recovery** — jobs orphaned by a crashed worker are re-claimed once their lease expires (default 5 minutes). Tune `LeaseDuration` to your longest safe gap between renewals.
-- **Shutdown** — the worker does not wait for running jobs. They receive a cancelled token and count as a failed attempt, so they retry later. Make long jobs observe `CancellationToken` and finish quickly.
-- **Dashboard security** — add `.RequireAuthorization()` to the dashboard group in production.
-- **Dead-letter alerting** — alert on the `background_jobs.dead_lettered` metric in Grafana.
-- **Health check** — call `IJobStorage.GetStatsAsync()` inside a standard `IHealthCheck`.
+**Is this a replacement for Hangfire or DotnetJobKit?**
+It is a small, complete runner for learning and for small services. It has no SQL Server storage, no transactional enqueue, and a simpler dashboard than Hangfire. For a fuller library, see [DotnetJobKit](https://github.com/almas-codes/DotnetJobKit).
+
+## Roadmap
+
+Known gaps, in rough priority order:
+
+- **Poison-job limit for re-claims.** A job that kills its worker every time is re-run forever. Count re-claims as attempts.
+- **Fencing for leases.** A stalled worker can still write its final status after another worker re-claims the job. A lease token checked on update would close this.
+- **Idempotency parity.** The in-memory store ignores dead-lettered jobs when matching idempotency keys; the PostgreSQL store does not.
+- **Full PostgreSQL mapping.** `created_at`, `started_at`, `completed_at`, `recurring_job_id` and `idempotency_key` are not read back into `JobRecord`.
+- **Tests for the dashboard and failure paths** through the running worker.
+
+## License
+
+There is no license file in this repository yet, so the code is not licensed for reuse. Add a `LICENSE` file before accepting outside use.
 
 ---
 

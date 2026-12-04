@@ -35,8 +35,13 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
         cmd.Parameters.AddWithValue("maxRetries",  job.MaxRetries);
         cmd.Parameters.AddWithValue("recurringId", (object?)job.RecurringJobId ?? DBNull.Value);
         cmd.Parameters.AddWithValue("idemKey",     (object?)job.IdempotencyKey ?? DBNull.Value);
-        var result = await cmd.ExecuteScalarAsync(ct);
-        return result as string ?? job.Id;
+        var inserted = await cmd.ExecuteScalarAsync(ct) as string;
+        if (inserted is not null || job.IdempotencyKey is null) return inserted ?? job.Id;
+
+        // ON CONFLICT DO NOTHING returns no row: the key was already used, so return that job's id.
+        await using var existing = dataSource.CreateCommand("SELECT id FROM background_jobs WHERE idempotency_key = @idemKey");
+        existing.Parameters.AddWithValue("idemKey", job.IdempotencyKey);
+        return (await existing.ExecuteScalarAsync(ct) as string) ?? job.Id;
     }
 
     /// <inheritdoc />
@@ -207,6 +212,20 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
         cmd.Parameters.AddWithValue("last", lastRun);
         cmd.Parameters.AddWithValue("next", nextRun);
         await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> TryClaimRecurringRunAsync(string recurringJobId, DateTimeOffset now, DateTimeOffset nextRun, CancellationToken ct = default)
+    {
+        // The WHERE clause is the claim: only one concurrent UPDATE can match a given due row.
+        await using var cmd = dataSource.CreateCommand("""
+            UPDATE background_jobs_recurring SET last_run_at = @now, next_run_at = @next
+            WHERE id = @id AND (next_run_at IS NULL OR next_run_at <= @now);
+            """);
+        cmd.Parameters.AddWithValue("id",   recurringJobId);
+        cmd.Parameters.AddWithValue("now",  now);
+        cmd.Parameters.AddWithValue("next", nextRun);
+        return await cmd.ExecuteNonQueryAsync(ct) > 0;
     }
 
     /// <inheritdoc />

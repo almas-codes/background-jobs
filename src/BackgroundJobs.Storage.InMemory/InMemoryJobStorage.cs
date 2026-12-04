@@ -124,6 +124,21 @@ public sealed class InMemoryJobStorage : IJobStorage
     }
 
     /// <inheritdoc />
+    public Task<bool> TryClaimRecurringRunAsync(string recurringJobId, DateTimeOffset now, DateTimeOffset nextRun, CancellationToken ct = default)
+    {
+        lock (_claimLock)
+        {
+            if (!_recurring.TryGetValue(recurringJobId, out var def)
+                || (def.NextRunAt is not null && def.NextRunAt > now))
+                return Task.FromResult(false);
+
+            def.LastRunAt = now;
+            def.NextRunAt = nextRun;
+            return Task.FromResult(true);
+        }
+    }
+
+    /// <inheritdoc />
     public Task<JobStorageStats> GetStatsAsync(CancellationToken ct = default)
     {
         var g = _jobs.Values.GroupBy(j => j.Status).ToDictionary(x => x.Key, x => x.Count());

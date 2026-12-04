@@ -8,7 +8,7 @@ namespace BackgroundJobs.Tests;
 /// Needs the <see cref="PostgreSqlTestDatabase.AdminVariable"/> environment variable; without it every test returns immediately.
 /// </summary>
 [Trait("Category", "PostgreSQL")]
-public sealed class PostgreSqlLeaseReclaimTests : LeaseReclaimContract, IAsyncLifetime
+public sealed class PostgreSqlLeaseReclaimTests : StoreContract, IAsyncLifetime
 {
     private PostgreSqlTestDatabase? _db;
 
