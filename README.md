@@ -24,13 +24,13 @@ I got tired of Hangfire's SQL Server lock-in and the XML config nightmare in Qua
 ## Solution layout
 
 ```
-BackgroundJobs.sln
+BackgroundJobs.slnx
 Directory.Build.props              (.NET 10, nullable, analyzers)
 src/
   BackgroundJobs.Abstractions/     interfaces + models — zero dependencies
   BackgroundJobs.Core/             engine, worker, client, DI extensions
   BackgroundJobs.Storage.InMemory/ thread-safe in-memory provider
-  BackgroundJobs.Storage.PostgreSql/ FOR UPDATE SKIP LOCKED, raw Npgsql
+  BackgroundJobs.Storage.PostgreSQL/ FOR UPDATE SKIP LOCKED, raw Npgsql
   BackgroundJobs.Dashboard/        Minimal API endpoints + inline HTML
 samples/
   BackgroundJobs.Sample.WebApi/    runnable demo — clone and F5
@@ -46,22 +46,22 @@ cd background-jobs/samples/BackgroundJobs.Sample.WebApi
 dotnet run
 ```
 
-Open **http://localhost:5000/jobs** — live dashboard, auto-refreshing every 2 seconds.
+Open **http://localhost:5180/jobs** — live dashboard, auto-refreshing every 2 seconds.
 
 Then try:
 
 ```bash
 # Queue a welcome email with a 5-second delay (idempotent)
-curl -X POST http://localhost:5000/users/alice/welcome-email
+curl -X POST http://localhost:5180/users/alice/welcome-email
 
 # High-priority instant email
-curl -X POST http://localhost:5000/users/alice/instant-email
+curl -X POST http://localhost:5180/users/alice/instant-email
 
 # Schedule a daily report at 06:00 UTC
-curl -X POST http://localhost:5000/reports/daily
+curl -X POST http://localhost:5180/reports/daily
 
 # Watch retry → dead-letter in action
-curl -X POST http://localhost:5000/demo/failing-job
+curl -X POST http://localhost:5180/demo/failing-job
 ```
 
 ## Setup in your own app
@@ -146,7 +146,7 @@ recurring.AddOrUpdate<ResizeImageJob>(
 
 ```bash
 # 1. Run the schema (once)
-psql "$CONNECTION_STRING" -f src/BackgroundJobs.Storage.PostgreSql/schema.sql
+psql "$CONNECTION_STRING" -f src/BackgroundJobs.Storage.PostgreSQL/schema.sql
 ```
 
 ```csharp
@@ -180,7 +180,7 @@ Metrics: `background_jobs.enqueued`, `.succeeded`, `.failed`, `.dead_lettered`, 
 
 ## Production checklist
 
-- **Graceful shutdown** — the `BackgroundService` stops cleanly; in-flight jobs are re-claimed on restart via lease expiry.
+- **Graceful shutdown** — the `BackgroundService` stops cleanly; re-claiming in-flight jobs after a crash via lease expiry is not implemented yet.
 - **Dashboard security** — add `.RequireAuthorization()` to the dashboard group in production.
 - **Dead-letter alerting** — alert on the `background_jobs.dead_lettered` metric in Grafana.
 - **Health check** — call `IJobStorage.GetStatsAsync()` inside a standard `IHealthCheck`.

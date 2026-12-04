@@ -7,7 +7,7 @@
     <Project Path="src/BackgroundJobs.Core/BackgroundJobs.Core.csproj" />
     <Project Path="src/BackgroundJobs.Dashboard/BackgroundJobs.Dashboard.csproj" />
     <Project Path="src/BackgroundJobs.Storage.InMemory/BackgroundJobs.Storage.InMemory.csproj" />
-    <Project Path="src/BackgroundJobs.Storage.PostgreSql/BackgroundJobs.Storage.PostgreSql.csproj" />
+    <Project Path="src/BackgroundJobs.Storage.PostgreSQL/BackgroundJobs.Storage.PostgreSql.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/BackgroundJobs.Tests/BackgroundJobs.Tests.csproj" />

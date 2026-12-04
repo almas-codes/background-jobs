@@ -27,15 +27,15 @@ retries with backoff, idempotency keys, dead-lettering, cooperative cancellation
 Dependency direction: `Abstractions` <- `Core` <- `Storage.*`; `Dashboard` -> `Abstractions` only;
 `Sample` -> Core, both storages, Dashboard; `Tests` -> Core, Storage.InMemory. `Abstractions` must not depend on `Core`.
 
-Note: the PostgreSQL folder is `BackgroundJobs.Storage.PostgreSQL` but the csproj, namespace, `.slnx` entry and sample
-`ProjectReference` use `PostgreSql`. This resolves on Windows (case-insensitive) but will break on case-sensitive file systems.
+Note: the PostgreSQL folder is `BackgroundJobs.Storage.PostgreSQL` but the csproj file and namespace use `PostgreSql`
+(`BackgroundJobs.Storage.PostgreSql.csproj`). Paths in `.slnx` and `ProjectReference`s must match this casing exactly.
 
 ## Commands (run from repo root)
 - Build: `dotnet build BackgroundJobs.slnx` (verified: 0 errors, ~184 analyzer/CS1591 warnings).
 - Test: `dotnet test BackgroundJobs.slnx` (verified: 7/7 pass).
 - Single test: `dotnet test tests/BackgroundJobs.Tests --filter "FullyQualifiedName~Idempotency"`.
 - Run sample: `dotnet run --project samples/BackgroundJobs.Sample.WebApi` (launch profile URL `http://localhost:5180`,
-  not 5000 as the README says). Currently crashes at startup on some machines; see Known issues.
+  dashboard at `/jobs`; verified starting).
 - Format check: `dotnet format BackgroundJobs.slnx --verify-no-changes` (runs; currently reports existing diffs/warnings,
   so do not mass-reformat).
 - Benchmarks / lint config: none in repo.
@@ -91,10 +91,8 @@ DI (`ServiceCollectionExtensions.AddBackgroundJobs`): singletons for `JobActivat
 - New test: add `[Fact]` methods to `tests/BackgroundJobs.Tests/` (new file per area is fine).
 
 ## Known issues (observed, not fixed)
-- `BackgroundJobServerOptions.ServerId` slices `[..48]`; when `MachineName:Pid:Guid` is shorter than 48 chars the options
-  constructor throws `ArgumentOutOfRangeException` and the host fails to start (reproduced with the sample).
 - Lease expiry is recorded but never used: claims only pick status 0/4, so `Processing` jobs orphaned by a crash are not
-  re-claimed (README claims otherwise). `JobStatus.Failed` is never assigned.
+  re-claimed (README notes this is not implemented yet). `JobStatus.Failed` is never assigned.
 - PostgreSQL `Map` does not read `created_at`, `started_at`, `completed_at`, `recurring_job_id`, `idempotency_key`,
   `lease_expires_at`.
 - No tests cover Core execution, PostgreSQL, Dashboard or recurring jobs.

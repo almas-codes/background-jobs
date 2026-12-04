@@ -10,6 +10,11 @@ public sealed class BackgroundJobServerOptions
     public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(5);
 
     // Unique identifier for this server instance — used for lease ownership
-    public string ServerId { get; set; } =
-        $"{Environment.MachineName}:{Environment.ProcessId}:{Guid.NewGuid():N}"[..48];
+    public string ServerId { get; set; } = CreateDefaultServerId();
+
+    private static string CreateDefaultServerId()
+    {
+        var id = $"{Environment.MachineName}:{Environment.ProcessId}:{Guid.NewGuid():N}";
+        return id.Length > 48 ? id[..48] : id;
+    }
 }

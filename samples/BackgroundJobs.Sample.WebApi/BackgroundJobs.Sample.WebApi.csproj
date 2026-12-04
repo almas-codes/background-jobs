@@ -7,7 +7,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\BackgroundJobs.Core\BackgroundJobs.Core.csproj" />
     <ProjectReference Include="..\..\src\BackgroundJobs.Storage.InMemory\BackgroundJobs.Storage.InMemory.csproj" />
-    <ProjectReference Include="..\..\src\BackgroundJobs.Storage.PostgreSql\BackgroundJobs.Storage.PostgreSql.csproj" />
+    <ProjectReference Include="..\..\src\BackgroundJobs.Storage.PostgreSQL\BackgroundJobs.Storage.PostgreSql.csproj" />
     <ProjectReference Include="..\..\src\BackgroundJobs.Dashboard\BackgroundJobs.Dashboard.csproj" />
   </ItemGroup>
   <ItemGroup>
