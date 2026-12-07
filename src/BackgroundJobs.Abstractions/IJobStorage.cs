@@ -8,7 +8,10 @@ namespace BackgroundJobs.Abstractions;
 /// </summary>
 public interface IJobStorage
 {
-    /// <summary>Persists a new job. Returns the existing job id when the idempotency key was already used.</summary>
+    /// <summary>
+    /// Persists a new job. Returns the existing job id when the idempotency key was already used by any
+    /// job still stored, whatever its status (dead-lettered included).
+    /// </summary>
     Task<string> CreateAsync(JobRecord job, CancellationToken ct = default);
 
     /// <summary>Returns the job with the given id, or <c>null</c> when it does not exist.</summary>
@@ -19,6 +22,8 @@ public interface IJobStorage
     /// (<c>Scheduled</c>/<c>AwaitingRetry</c> with <c>ScheduledAt</c> in the past) or orphaned
     /// (<c>Processing</c> with an expired lease). Claimed jobs are marked <c>Processing</c>
     /// and leased to <paramref name="serverId"/> for <paramref name="leaseDuration"/> under a new lease token.
+    /// Re-claiming an orphan counts as an attempt (<c>RetryCount</c> + 1); once that passes <c>MaxRetries</c>
+    /// the job is dead-lettered in the same step and not returned.
     /// PostgreSQL: use FOR UPDATE SKIP LOCKED. SQL Server: use READPAST+ROWLOCK. Redis: Lua script.
     /// </summary>
     Task<IReadOnlyList<JobRecord>> ClaimDueJobsAsync(

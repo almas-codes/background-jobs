@@ -12,7 +12,7 @@
 - **Delayed and scheduled jobs**: `delay:` or `enqueueAt:`.
 - **Cron recurring jobs**: standard cron expressions with a time zone (via Cronos). Each occurrence is claimed once, even with several servers.
 - **Retries with exponential backoff and jitter**: 2^n seconds, capped at 10 minutes, plus up to 30% jitter.
-- **Dead-letter state**: a job that fails more than `MaxRetries` times is kept for inspection.
+- **Dead-letter state**: a job that fails more than `MaxRetries` times, or keeps crashing its worker, is kept for inspection.
 - **Leases and crash recovery**: a running job renews its lease; if its worker dies, another worker re-claims the job after the lease expires. A lease token fences the old worker out.
 - **Graceful shutdown**: running jobs are cancelled and handed back without counting a failed attempt.
 - **Priorities and queue limits**: `Low`, `Normal`, `High`, `Critical`, plus per-queue concurrency limits.
@@ -72,7 +72,7 @@ Read them in this order. Most concepts live in one file; Store, Claim and Lease 
 | Lease | A claim with an expiry time and a token. A running job renews it; if its worker dies, it runs out and another worker may re-claim the job. Each claim gets a new `LeaseToken`, and every write made under a claim (status, renewal) checks it, so a worker that lost its lease cannot overwrite the job. When a renewal is refused, the worker cancels the job and discards its result | `ClaimedBy`, `LeaseExpiresAt` and `LeaseToken` in [JobRecord.cs](src/BackgroundJobs.Abstractions/JobRecord.cs); renewal in `RenewLeaseWhileRunningAsync` in [BackgroundJobServerHostedService.cs](src/BackgroundJobs.Core/BackgroundJobServerHostedService.cs); expiry and fencing rules in `IsClaimable` and `HoldsLease` ([InMemoryJobStorage.cs](src/BackgroundJobs.Storage.InMemory/InMemoryJobStorage.cs)) and the claim and update SQL ([PostgreSqlJobStorage.cs](src/BackgroundJobs.Storage.PostgreSQL/PostgreSqlJobStorage.cs)) |
 | Attempt | One run of a job. A failed attempt increments `RetryCount`. A shutdown is not a failure: the job is handed back as `Scheduled` and the attempt is not counted | `RunAttemptAsync` in [BackgroundJobServerHostedService.cs](src/BackgroundJobs.Core/BackgroundJobServerHostedService.cs) |
 | Retry | A failed attempt waits for a backoff delay, then runs again | [RetryBackoffCalculator.cs](src/BackgroundJobs.Core/RetryBackoffCalculator.cs), used in `ExecuteJobAsync` |
-| Dead letter | A job that failed more than `MaxRetries` times. Kept for inspection | `MoveToDeadLetterAsync` in [IJobStorage.cs](src/BackgroundJobs.Abstractions/IJobStorage.cs), called from `ExecuteJobAsync` |
+| Dead letter | A job that used up more than `MaxRetries` attempts. Kept for inspection | `MoveToDeadLetterAsync` in [IJobStorage.cs](src/BackgroundJobs.Abstractions/IJobStorage.cs), called from `RunAttemptAsync`; for jobs that keep crashing their worker, `ClaimDueJobsAsync` in each store |
 | Activation | Resolves the job class from DI and invokes the method | [JobActivator.cs](src/BackgroundJobs.Core/JobActivator.cs) |
 | Worker loop | Polls the store, claims a batch, runs jobs under concurrency limits | `DispatchDueJobsAsync` in [BackgroundJobServerHostedService.cs](src/BackgroundJobs.Core/BackgroundJobServerHostedService.cs) |
 | Recurring job | A cron definition that creates a job each time it is due. Claiming the run and creating its job is one atomic step | [RecurringJobManager.cs](src/BackgroundJobs.Core/RecurringJobManager.cs), `ProcessRecurringJobsAsync`, `TryClaimRecurringRunAsync` in each store |
@@ -84,7 +84,8 @@ Read them in this order. Most concepts live in one file; Store, Claim and Lease 
 - Execution is **at-least-once**. If a worker stalls past its lease, another worker may run the job while the first is still running. The first worker's writes are refused once the job is re-claimed, and its job is cancelled when its next renewal is refused, but the job body may still have run twice. Make job bodies idempotent.
 - On shutdown the worker cancels running jobs, hands them back as `Scheduled` without counting an attempt, and waits for them in `StopAsync` (for as long as the host's shutdown timeout allows).
 - A heartbeat that fails (for example, the database is down) is logged and retried; it never costs a worker slot.
-- A re-claim does not count as a failed attempt, so a job that kills its worker on every run is re-run without limit. There is no poison-job limit yet.
+- A re-claim (the lease expired, so the worker probably died) counts as an attempt. A job that kills its worker on every run is dead-lettered once it passes `MaxRetries`, with the reason "Lease expired too many times".
+- An idempotency key stays taken while its job is stored, whatever its status (dead-lettered included), in both stores.
 
 ## Example
 
@@ -147,9 +148,9 @@ The provider uses `FOR UPDATE SKIP LOCKED`, so several instances can poll the sa
 dotnet test BackgroundJobs.slnx
 ```
 
-The 44 tests cover:
+The 48 tests cover:
 
-- the store rules for in-memory and PostgreSQL: expired leases are re-claimed, live leases are not, renewal extends a lease, only the owner can renew, a worker that lost its lease cannot overwrite the job, concurrent claims never return the same job, idempotency keys return the first id (also under concurrent enqueue), concurrent recurring claims have one winner and create one job, a failed recurring insert leaves the run due, and re-registering an unchanged schedule keeps a due run;
+- the store rules for in-memory and PostgreSQL: expired leases are re-claimed, live leases are not, a job that never finishes is dead-lettered after too many re-claims, an idempotency key stays taken after dead-lettering, renewal extends a lease, only the owner can renew, a worker that lost its lease cannot overwrite the job, concurrent claims never return the same job, idempotency keys return the first id (also under concurrent enqueue), concurrent recurring claims have one winner and create one job, a failed recurring insert leaves the run due, and re-registering an unchanged schedule keeps a due run;
 - the in-memory store: a caller's unsaved changes are invisible to other pollers;
 - the schema script: it runs twice and creates the lease index;
 - the hosted worker: an end-to-end run, a failing heartbeat does not leak worker slots, a lost lease cancels the job without writing its result, and shutdown releases a running job without counting an attempt;
@@ -189,8 +190,6 @@ It is a small, complete runner for learning and for small services. It has no SQ
 
 Known gaps, in rough priority order:
 
-- **Poison-job limit for re-claims.** A job that kills its worker every time is re-run forever. Count re-claims as attempts.
-- **Idempotency parity.** The in-memory store ignores dead-lettered jobs when matching idempotency keys; the PostgreSQL store does not.
 - **Full PostgreSQL mapping.** `created_at`, `started_at`, `completed_at`, `recurring_job_id` and `idempotency_key` are not read back into `JobRecord`.
 - **Tests for the dashboard and failure paths** through the running worker.
 

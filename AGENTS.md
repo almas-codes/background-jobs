@@ -32,7 +32,7 @@ Note: the PostgreSQL folder is `BackgroundJobs.Storage.PostgreSQL` but the cspro
 
 ## Commands (run from repo root)
 - Build: `dotnet build BackgroundJobs.slnx` (verified: 0 errors, 0 warnings; was 184 before the warning cleanup).
-- Test: `dotnet test BackgroundJobs.slnx` (verified: 44/44 pass, with and without PostgreSQL; PostgreSQL tests pass vacuously without `BACKGROUNDJOBS_PG_ADMIN`).
+- Test: `dotnet test BackgroundJobs.slnx` (verified: 48/48 pass, with and without PostgreSQL; PostgreSQL tests pass vacuously without `BACKGROUNDJOBS_PG_ADMIN`).
 - PostgreSQL tests: set `BACKGROUNDJOBS_PG_ADMIN` to an admin connection string (never write the password into a file);
   exclude them with `--filter "Category!=PostgreSQL"`.
 - Single test: `dotnet test tests/BackgroundJobs.Tests --filter "FullyQualifiedName~IdempotencyKey"`.
@@ -99,7 +99,9 @@ DI (`ServiceCollectionExtensions.AddBackgroundJobs`): singletons for `JobActivat
 - New job type (sample): add a class to `samples/BackgroundJobs.Sample.WebApi/Jobs/`, register `AddScoped<T>()` in
   `Program.cs`, enqueue via `IJobClient` from an endpoint.
 - New storage provider: new project `src/BackgroundJobs.Storage.<Name>/` referencing Abstractions + Core, implement all
-  14 `IJobStorage` members (claim must be atomic, re-claim expired leases and issue a new lease token; renewal and status
+  14 `IJobStorage` members (claim must be atomic, re-claim expired leases and issue a new lease token; a re-claim
+  increments `RetryCount` and dead-letters past `MaxRetries` in the same step; an idempotency key stays taken while its job
+  exists, whatever its status; renewal and status
   writes must be fenced on `ClaimedBy` + `LeaseToken`; the recurring claim must insert its job in the same step),
   add `Use<Name>()` extension, add to `BackgroundJobs.slnx`, and run the contract tests against it.
 - New column / JobRecord field: `src/BackgroundJobs.Abstractions/JobRecord.cs`, then `InMemoryJobStorage`,
@@ -112,8 +114,8 @@ DI (`ServiceCollectionExtensions.AddBackgroundJobs`): singletons for `JobActivat
 ## Known issues (observed, not fixed)
 - Execution is at-least-once: a worker that stalls past its lease can run alongside the re-claiming worker until its next
   renewal is refused. Its writes are fenced, but the job body may run twice.
-- In-memory idempotency ignores dead-lettered jobs; PostgreSQL does not.
-- A re-claim does not increment `RetryCount`, so a job that crashes its worker every time is re-run without limit.
+- A job re-claimed after a hard crash restarts from scratch; a re-claim counts toward `MaxRetries`, so a job that
+  keeps crashing its worker is dead-lettered by the claim.
 - `JobStatus.Failed` is never assigned.
 - PostgreSQL `Map` does not read `created_at`, `started_at`, `completed_at`, `recurring_job_id`, `idempotency_key`.
 - Not tested: Dashboard endpoints, recurring scheduling through the running worker, and retry/dead-letter paths through

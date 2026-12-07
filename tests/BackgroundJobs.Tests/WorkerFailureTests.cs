@@ -66,7 +66,7 @@ public class WorkerFailureTests
         var stored = await storage.GetAsync(jobId);
         stored!.ClaimedBy.Should().Be("worker-b");
         stored.Status.Should().Be(JobStatus.Processing, "worker-a must not overwrite worker-b's job");
-        stored.RetryCount.Should().Be(0);
+        stored.RetryCount.Should().Be(1, "worker-b's re-claim counts one attempt; worker-a adds nothing");
         stored.LastError.Should().BeNull();
     }
 

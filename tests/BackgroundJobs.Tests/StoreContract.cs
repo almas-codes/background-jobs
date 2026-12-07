@@ -97,7 +97,8 @@ public abstract class StoreContract
         var claimB = (await storage.ClaimDueJobsAsync(["default"], 10, "worker-b", LongLease))[0];
 
         claimA.Status = JobStatus.AwaitingRetry;
-        claimA.RetryCount = 1;
+        claimA.RetryCount = 5;
+        claimA.LastError  = "stale";
         var staleWrite = await storage.UpdateAsync(claimA);
         claimB.Status = JobStatus.Succeeded;
         var ownerWrite = await storage.UpdateAsync(claimB);
@@ -109,7 +110,50 @@ public abstract class StoreContract
         staleDeadLetter.Should().BeFalse();
         var stored = await storage.GetAsync(id);
         stored!.Status.Should().Be(JobStatus.Succeeded);
-        stored.RetryCount.Should().Be(0);
+        stored.RetryCount.Should().Be(1, "worker-b's re-claim counts one attempt; worker-a's write is refused");
+        stored.LastError.Should().BeNull();
+    }
+
+    /// <summary>
+    /// Poison job: its worker dies every time, so its lease keeps expiring. Each re-claim counts as an attempt,
+    /// and once that passes MaxRetries the job is dead-lettered instead of being handed out again.
+    /// </summary>
+    [Fact]
+    public async Task JobThatNeverFinishesIsDeadLetteredAfterMaxReclaims()
+    {
+        var storage = Store;
+        if (storage is null) return;
+        var lease = TimeSpan.FromMilliseconds(50);
+        var id = await storage.CreateAsync(TestJobs.Make(DateTimeOffset.UtcNow.AddSeconds(-1), maxRetries: 2));
+
+        var claims = new List<int>();
+        for (var i = 0; i < 4; i++)
+        {
+            claims.Add((await storage.ClaimDueJobsAsync(["default"], 10, $"worker-{i}", lease)).Count);
+            await Task.Delay(150); // the worker "crashes"; its lease runs out
+        }
+
+        claims.Should().Equal([1, 1, 1, 0], "the first claim plus two re-claims run; the third re-claim dead-letters");
+        var stored = await storage.GetAsync(id);
+        stored!.Status.Should().Be(JobStatus.DeadLetter);
+        stored.RetryCount.Should().Be(3);
+        stored.LastError.Should().Contain("Lease expired too many times");
+    }
+
+    /// <summary>An idempotency key stays taken after its job is dead-lettered (PostgreSQL's UNIQUE constraint; in-memory matches).</summary>
+    [Fact]
+    public async Task IdempotencyKeyStaysTakenAfterDeadLetter()
+    {
+        var storage = Store;
+        if (storage is null) return;
+        var key = $"key-{Guid.NewGuid():N}";
+        var first = await storage.CreateAsync(TestJobs.Make(DateTimeOffset.UtcNow, idempotencyKey: key));
+        await storage.MoveToDeadLetterAsync((await storage.GetAsync(first))!);
+
+        var second = await storage.CreateAsync(TestJobs.Make(DateTimeOffset.UtcNow, idempotencyKey: key));
+
+        second.Should().Be(first);
+        (await storage.GetStatsAsync()).Scheduled.Should().Be(0, "no new job is created");
     }
 
     /// <summary>Two workers enqueue with the same idempotency key at once: one job is stored, both get its id.</summary>

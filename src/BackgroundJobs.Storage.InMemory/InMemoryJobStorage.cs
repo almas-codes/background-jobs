@@ -19,15 +19,18 @@ public sealed class InMemoryJobStorage : IJobStorage
     private readonly Dictionary<string, RecurringJobDefinition> _recurring = [];
     private readonly Lock _lock = new();
 
+    private const string PoisonReason = "Lease expired too many times; the job may be crashing its worker.";
+
     /// <inheritdoc />
     public Task<string> CreateAsync(JobRecord job, CancellationToken ct = default)
     {
         lock (_lock)
         {
+            // Like PostgreSQL's UNIQUE constraint: a key stays taken for as long as its job exists,
+            // whatever its status (dead-lettered included).
             if (job.IdempotencyKey is not null)
             {
-                var existing = _jobs.Values.FirstOrDefault(
-                    j => j.IdempotencyKey == job.IdempotencyKey && j.Status != JobStatus.DeadLetter);
+                var existing = _jobs.Values.FirstOrDefault(j => j.IdempotencyKey == job.IdempotencyKey);
                 if (existing is not null)
                     return Task.FromResult(existing.Id);
             }
@@ -60,13 +63,22 @@ public sealed class InMemoryJobStorage : IJobStorage
 
             foreach (var job in due)
             {
+                // A re-claim (lease expired while Processing) counts as an attempt: the job may be
+                // crashing its worker. Past MaxRetries it is dead-lettered instead of run again.
+                if (job.Status == JobStatus.Processing && ++job.RetryCount > job.MaxRetries)
+                {
+                    job.Status    = JobStatus.DeadLetter;
+                    job.LastError = PoisonReason;
+                    continue;
+                }
                 job.Status         = JobStatus.Processing;
                 job.ClaimedBy      = serverId;
                 job.LeaseExpiresAt = now + leaseDuration;
                 job.LeaseToken     = Guid.NewGuid();
             }
 
-            return Task.FromResult<IReadOnlyList<JobRecord>>(due.Select(Copy).ToList());
+            return Task.FromResult<IReadOnlyList<JobRecord>>(
+                due.Where(j => j.Status == JobStatus.Processing).Select(Copy).ToList());
         }
     }
 

@@ -13,6 +13,8 @@ namespace BackgroundJobs.Storage.PostgreSql;
 /// </summary>
 public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStorage
 {
+    private const string PoisonReason = "Lease expired too many times; the job may be crashing its worker.";
+
     /// <inheritdoc />
     public async Task<string> CreateAsync(JobRecord job, CancellationToken ct = default)
     {
@@ -51,6 +53,9 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
         // Rows locked by another connection are simply skipped — no blocking, no duplicates.
         // The second branch re-claims orphaned work: Processing rows whose lease has expired.
         // Every claim gets a new lease_token, so writes from the previous owner are refused.
+        // A re-claim counts as an attempt (the job may be crashing its worker). Once that passes
+        // max_retries the row is dead-lettered in the same statement and not returned.
+        // In SET, the right-hand sides see the row as it was before this update.
         await using var cmd = dataSource.CreateCommand("""
             WITH cte AS (
                 SELECT id FROM background_jobs
@@ -62,19 +67,27 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
                 ORDER BY priority DESC, scheduled_at
                 LIMIT @batchSize
                 FOR UPDATE SKIP LOCKED
+            ),
+            claimed AS (
+                UPDATE background_jobs j
+                SET status = CASE WHEN j.status = 1 AND j.retry_count + 1 > j.max_retries THEN 6 ELSE 1 END,
+                    retry_count = CASE WHEN j.status = 1 THEN j.retry_count + 1 ELSE j.retry_count END,
+                    last_error  = CASE WHEN j.status = 1 AND j.retry_count + 1 > j.max_retries
+                                       THEN @poisonReason ELSE j.last_error END,
+                    claimed_by = @serverId,
+                    lease_expires_at = now() + @lease,
+                    lease_token = gen_random_uuid(),
+                    started_at = now()
+                FROM cte WHERE j.id = cte.id
+                RETURNING j.*
             )
-            UPDATE background_jobs j
-            SET status = 1, claimed_by = @serverId,
-                lease_expires_at = now() + @lease,
-                lease_token = gen_random_uuid(),
-                started_at = now()
-            FROM cte WHERE j.id = cte.id
-            RETURNING j.*;
+            SELECT * FROM claimed WHERE status = 1;
             """);
-        cmd.Parameters.AddWithValue("queues",    queues);
-        cmd.Parameters.AddWithValue("batchSize", batchSize);
-        cmd.Parameters.AddWithValue("serverId",  serverId);
-        cmd.Parameters.AddWithValue("lease",     leaseDuration);
+        cmd.Parameters.AddWithValue("queues",       queues);
+        cmd.Parameters.AddWithValue("batchSize",    batchSize);
+        cmd.Parameters.AddWithValue("serverId",     serverId);
+        cmd.Parameters.AddWithValue("lease",        leaseDuration);
+        cmd.Parameters.AddWithValue("poisonReason", PoisonReason);
         var results = new List<JobRecord>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct)) results.Add(Map(reader));
