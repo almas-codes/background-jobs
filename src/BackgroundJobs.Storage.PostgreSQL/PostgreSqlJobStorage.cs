@@ -2,6 +2,7 @@ using BackgroundJobs.Abstractions;
 using BackgroundJobs.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace BackgroundJobs.Storage.PostgreSql;
 
@@ -23,18 +24,7 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
             ON CONFLICT (idempotency_key) DO NOTHING
             RETURNING id;
             """);
-        cmd.Parameters.AddWithValue("id",          job.Id);
-        cmd.Parameters.AddWithValue("type",        job.TypeName);
-        cmd.Parameters.AddWithValue("method",      job.MethodName);
-        cmd.Parameters.AddWithValue("paramTypes",  string.Join('|', job.ParameterTypeNames));
-        cmd.Parameters.AddWithValue("args",        job.ArgumentsJson);
-        cmd.Parameters.AddWithValue("queue",       job.Queue);
-        cmd.Parameters.AddWithValue("priority",    (int)job.Priority);
-        cmd.Parameters.AddWithValue("status",      (int)job.Status);
-        cmd.Parameters.AddWithValue("scheduledAt", job.ScheduledAt);
-        cmd.Parameters.AddWithValue("maxRetries",  job.MaxRetries);
-        cmd.Parameters.AddWithValue("recurringId", (object?)job.RecurringJobId ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("idemKey",     (object?)job.IdempotencyKey ?? DBNull.Value);
+        AddNewJobParameters(cmd, job);
         var inserted = await cmd.ExecuteScalarAsync(ct) as string;
         if (inserted is not null || job.IdempotencyKey is null) return inserted ?? job.Id;
 
@@ -60,6 +50,7 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
         // FOR UPDATE SKIP LOCKED: multiple servers poll the same table with zero contention.
         // Rows locked by another connection are simply skipped — no blocking, no duplicates.
         // The second branch re-claims orphaned work: Processing rows whose lease has expired.
+        // Every claim gets a new lease_token, so writes from the previous owner are refused.
         await using var cmd = dataSource.CreateCommand("""
             WITH cte AS (
                 SELECT id FROM background_jobs
@@ -75,6 +66,7 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
             UPDATE background_jobs j
             SET status = 1, claimed_by = @serverId,
                 lease_expires_at = now() + @lease,
+                lease_token = gen_random_uuid(),
                 started_at = now()
             FROM cte WHERE j.id = cte.id
             RETURNING j.*;
@@ -90,22 +82,23 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
     }
 
     /// <inheritdoc />
-    public async Task<bool> RenewLeaseAsync(string jobId, string serverId, TimeSpan leaseDuration, CancellationToken ct = default)
+    public async Task<bool> RenewLeaseAsync(JobRecord job, TimeSpan leaseDuration, CancellationToken ct = default)
     {
-        // Matches only while this server still owns the job; zero rows means the lease was lost.
+        // Matches only while this claim still owns the job; zero rows means the lease was lost.
         await using var cmd = dataSource.CreateCommand("""
             UPDATE background_jobs SET lease_expires_at = now() + @lease
-            WHERE id = @id AND status = 1 AND claimed_by = @serverId;
+            WHERE id = @id AND status = 1 AND claimed_by = @claimedBy AND lease_token = @token;
             """);
-        cmd.Parameters.AddWithValue("id",       jobId);
-        cmd.Parameters.AddWithValue("serverId", serverId);
-        cmd.Parameters.AddWithValue("lease",    leaseDuration);
+        cmd.Parameters.AddWithValue("id",    job.Id);
+        cmd.Parameters.AddWithValue("lease", leaseDuration);
+        AddLeaseParameters(cmd, job);
         return await cmd.ExecuteNonQueryAsync(ct) > 0;
     }
 
     /// <inheritdoc />
-    public async Task UpdateAsync(JobRecord job, CancellationToken ct = default)
+    public async Task<bool> UpdateAsync(JobRecord job, CancellationToken ct = default)
     {
+        // The fence: a record with a lease token is written only while that claim still owns the job.
         await using var cmd = dataSource.CreateCommand("""
             UPDATE background_jobs SET
                 status       = @status,
@@ -114,8 +107,10 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
                 retry_count  = @retries,
                 last_error   = @error,
                 scheduled_at = @scheduledAt
-            WHERE id = @id;
+            WHERE id = @id
+              AND (@token IS NULL OR (status = 1 AND claimed_by = @claimedBy AND lease_token = @token));
             """);
+        AddLeaseParameters(cmd, job);
         cmd.Parameters.AddWithValue("id",          job.Id);
         cmd.Parameters.AddWithValue("status",      (int)job.Status);
         cmd.Parameters.AddWithValue("started",     (object?)job.StartedAt   ?? DBNull.Value);
@@ -123,7 +118,7 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
         cmd.Parameters.AddWithValue("retries",     job.RetryCount);
         cmd.Parameters.AddWithValue("error",       (object?)job.LastError   ?? DBNull.Value);
         cmd.Parameters.AddWithValue("scheduledAt", job.ScheduledAt);
-        await cmd.ExecuteNonQueryAsync(ct);
+        return await cmd.ExecuteNonQueryAsync(ct) > 0;
     }
 
     /// <inheritdoc />
@@ -135,17 +130,19 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
     }
 
     /// <inheritdoc />
-    public async Task MoveToDeadLetterAsync(JobRecord job, CancellationToken ct = default)
+    public Task<bool> MoveToDeadLetterAsync(JobRecord job, CancellationToken ct = default)
     {
         job.Status = JobStatus.DeadLetter;
-        await UpdateAsync(job, ct);
+        return UpdateAsync(job, ct);
     }
 
     /// <inheritdoc />
     public async Task UpsertRecurringJobAsync(RecurringJobDefinition definition, CancellationToken ct = default)
     {
+        // Re-registering an unchanged schedule (every app start) keeps the stored next_run_at,
+        // so a run that is already due is not pushed to the next occurrence.
         await using var cmd = dataSource.CreateCommand("""
-            INSERT INTO background_jobs_recurring
+            INSERT INTO background_jobs_recurring AS r
                 (id,type_name,method_name,parameter_type_names,arguments_json,cron_expression,timezone_id,queue,next_run_at)
             VALUES (@id,@type,@method,@paramTypes,@args,@cron,@tz,@queue,@next)
             ON CONFLICT (id) DO UPDATE SET
@@ -154,7 +151,10 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
                 arguments_json=EXCLUDED.arguments_json,
                 cron_expression=EXCLUDED.cron_expression,
                 timezone_id=EXCLUDED.timezone_id,
-                queue=EXCLUDED.queue, next_run_at=EXCLUDED.next_run_at;
+                queue=EXCLUDED.queue,
+                next_run_at = CASE
+                    WHEN r.cron_expression = EXCLUDED.cron_expression AND r.timezone_id = EXCLUDED.timezone_id
+                    THEN r.next_run_at ELSE EXCLUDED.next_run_at END;
             """);
         cmd.Parameters.AddWithValue("id",         definition.Id);
         cmd.Parameters.AddWithValue("type",       definition.TypeName);
@@ -215,14 +215,26 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
     }
 
     /// <inheritdoc />
-    public async Task<bool> TryClaimRecurringRunAsync(string recurringJobId, DateTimeOffset now, DateTimeOffset nextRun, CancellationToken ct = default)
+    public async Task<bool> TryClaimRecurringRunAsync(string recurringJobId, DateTimeOffset now, DateTimeOffset nextRun,
+        JobRecord job, CancellationToken ct = default)
     {
-        // The WHERE clause is the claim: only one concurrent UPDATE can match a given due row.
+        // One statement, so one transaction: the UPDATE's WHERE clause is the claim (only one concurrent
+        // UPDATE can match a due row), and the INSERT runs only for the winner. If the INSERT fails,
+        // the claim rolls back with it and the run stays due.
         await using var cmd = dataSource.CreateCommand("""
-            UPDATE background_jobs_recurring SET last_run_at = @now, next_run_at = @next
-            WHERE id = @id AND (next_run_at IS NULL OR next_run_at <= @now);
+            WITH claimed AS (
+                UPDATE background_jobs_recurring SET last_run_at = @now, next_run_at = @next
+                WHERE id = @definitionId AND (next_run_at IS NULL OR next_run_at <= @now)
+                RETURNING id
+            )
+            INSERT INTO background_jobs
+                (id, type_name, method_name, parameter_type_names, arguments_json,
+                 queue, priority, status, scheduled_at, max_retries, recurring_job_id, idempotency_key)
+            SELECT @id,@type,@method,@paramTypes,@args,@queue,@priority,@status,@scheduledAt,@maxRetries,@recurringId,@idemKey
+            FROM claimed;
             """);
-        cmd.Parameters.AddWithValue("id",   recurringJobId);
+        AddNewJobParameters(cmd, job);
+        cmd.Parameters.AddWithValue("definitionId", recurringJobId);
         cmd.Parameters.AddWithValue("now",  now);
         cmd.Parameters.AddWithValue("next", nextRun);
         return await cmd.ExecuteNonQueryAsync(ct) > 0;
@@ -274,7 +286,32 @@ public sealed class PostgreSqlJobStorage(NpgsqlDataSource dataSource) : IJobStor
         LastError          = r.IsDBNull(r.GetOrdinal("last_error"))  ? null : r.GetString(r.GetOrdinal("last_error")),
         ClaimedBy          = r.IsDBNull(r.GetOrdinal("claimed_by"))  ? null : r.GetString(r.GetOrdinal("claimed_by")),
         LeaseExpiresAt     = r.IsDBNull(r.GetOrdinal("lease_expires_at")) ? null : r.GetFieldValue<DateTimeOffset>(r.GetOrdinal("lease_expires_at")),
+        LeaseToken         = r.IsDBNull(r.GetOrdinal("lease_token")) ? null : r.GetGuid(r.GetOrdinal("lease_token")),
     };
+
+    // Parameters for inserting a new job row (CreateAsync and the recurring claim).
+    private static void AddNewJobParameters(NpgsqlCommand cmd, JobRecord job)
+    {
+        cmd.Parameters.AddWithValue("id",          job.Id);
+        cmd.Parameters.AddWithValue("type",        job.TypeName);
+        cmd.Parameters.AddWithValue("method",      job.MethodName);
+        cmd.Parameters.AddWithValue("paramTypes",  string.Join('|', job.ParameterTypeNames));
+        cmd.Parameters.AddWithValue("args",        job.ArgumentsJson);
+        cmd.Parameters.AddWithValue("queue",       job.Queue);
+        cmd.Parameters.AddWithValue("priority",    (int)job.Priority);
+        cmd.Parameters.AddWithValue("status",      (int)job.Status);
+        cmd.Parameters.AddWithValue("scheduledAt", job.ScheduledAt);
+        cmd.Parameters.AddWithValue("maxRetries",  job.MaxRetries);
+        cmd.Parameters.AddWithValue("recurringId", (object?)job.RecurringJobId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("idemKey",     (object?)job.IdempotencyKey ?? DBNull.Value);
+    }
+
+    // The claim a fenced write is checked against. Typed, because either value may be NULL.
+    private static void AddLeaseParameters(NpgsqlCommand cmd, JobRecord job)
+    {
+        cmd.Parameters.AddWithValue("claimedBy", NpgsqlDbType.Text, (object?)job.ClaimedBy  ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("token",     NpgsqlDbType.Uuid, (object?)job.LeaseToken ?? DBNull.Value);
+    }
 }
 
 /// <summary>Registers the PostgreSQL storage provider.</summary>

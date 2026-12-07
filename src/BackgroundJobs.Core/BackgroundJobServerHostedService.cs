@@ -45,6 +45,24 @@ public sealed partial class BackgroundJobServerHostedService(
         } while (await timer.WaitForNextTickAsync(stoppingToken));
     }
 
+    /// <summary>
+    /// Stops polling and cancels running jobs, which hand their claims back. Then waits for them to finish
+    /// (by taking every worker slot), for no longer than the host allows.
+    /// </summary>
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        await base.StopAsync(cancellationToken);
+        try
+        {
+            for (var i = 0; i < _opts.WorkerCount; i++)
+                await GlobalLimiter.WaitAsync(cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            // The host's shutdown timeout ran out; jobs still running are re-claimed after their lease expires.
+        }
+    }
+
     private async Task DispatchDueJobsAsync(CancellationToken stoppingToken)
     {
         if (GlobalLimiter.CurrentCount == 0) return;
@@ -74,29 +92,47 @@ public sealed partial class BackgroundJobServerHostedService(
         return false;
     }
 
+    // Hands a claimed job back as Scheduled without counting an attempt. ClaimedBy and LeaseToken stay
+    // on the record: they are the claim this (fenced) write is checked against.
     private async Task ReleaseClaimAsync(JobRecord job)
     {
-        job.Status         = JobStatus.Scheduled;
-        job.ClaimedBy      = null;
-        job.LeaseExpiresAt = null;
+        job.Status = JobStatus.Scheduled;
         await storage.UpdateAsync(job, CancellationToken.None);
     }
 
     private SemaphoreSlim GetLimiterFor(string queue) => _queueLimiters.GetOrAdd(queue, q =>
         new SemaphoreSlim(_opts.QueueConcurrencyLimits.GetValueOrDefault(q, _opts.WorkerCount)));
 
+    // Runs one claimed job. Its worker slots are released whatever happens, so a storage outage
+    // can never leak a slot and slowly stop dispatching.
     private async Task ExecuteJobAsync(JobRecord job, SemaphoreSlim queueLimiter, CancellationToken serverStopping)
     {
-        using var jobCts = CancellationTokenSource.CreateLinkedTokenSource(serverStopping);
+        try
+        {
+            await RunAttemptAsync(job, serverStopping);
+        }
+        catch (Exception ex)
+        {
+            // A storage write failed. The lease runs out and another worker re-claims the job.
+            LogAttemptError(logger, ex, job.Id);
+        }
+        finally
+        {
+            queueLimiter.Release();
+            GlobalLimiter.Release();
+        }
+    }
+
+    private async Task RunAttemptAsync(JobRecord job, CancellationToken serverStopping)
+    {
+        // The job's token fires on shutdown, on IJobClient.Cancel, or when the heartbeat finds the lease lost.
+        using var leaseLost = new CancellationTokenSource();
+        using var jobCts = CancellationTokenSource.CreateLinkedTokenSource(serverStopping, leaseLost.Token);
         cancellations.Register(job.Id, jobCts);
 
-        job.Status    = JobStatus.Processing;
-        job.StartedAt = DateTimeOffset.UtcNow;
-        await storage.UpdateAsync(job, CancellationToken.None);
-
         // Keep the lease alive while the job runs, so long jobs are never mistaken for orphans.
-        using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(serverStopping);
-        var heartbeat = RenewLeaseWhileRunningAsync(job.Id, heartbeatCts.Token);
+        using var heartbeatCts = new CancellationTokenSource();
+        var heartbeat = RenewLeaseWhileRunningAsync(job, leaseLost, heartbeatCts.Token);
 
         using var activity = JobDiagnostics.ActivitySource.StartActivity("job.execute");
         activity?.SetTag("job.id",    job.Id);
@@ -106,20 +142,34 @@ public sealed partial class BackgroundJobServerHostedService(
         var sw = Stopwatch.StartNew();
         try
         {
+            job.Status    = JobStatus.Processing;
+            job.StartedAt = DateTimeOffset.UtcNow;
+            if (!await SaveOutcomeAsync(job, leaseLost.Token)) return;
+
             await activator.ExecuteAsync(job, jobCts.Token);
 
             job.Status      = JobStatus.Succeeded;
             job.CompletedAt = DateTimeOffset.UtcNow;
-            await storage.UpdateAsync(job, CancellationToken.None);
+            if (!await SaveOutcomeAsync(job, leaseLost.Token)) return;
             JobDiagnostics.JobsSucceeded.Add(1);
             LogJobSucceeded(logger, job.Id, sw.ElapsedMilliseconds);
         }
-        catch (OperationCanceledException) when (jobCts.IsCancellationRequested && !serverStopping.IsCancellationRequested)
+        catch (Exception) when (leaseLost.IsCancellationRequested)
+        {
+            // Another worker owns the job now; its result is the one that counts.
+            LogOutcomeDiscarded(logger, job.Id);
+        }
+        catch (OperationCanceledException) when (serverStopping.IsCancellationRequested)
+        {
+            // Shutdown is not a failure: hand the job back without counting an attempt.
+            await ReleaseClaimAsync(job);
+            LogJobReleased(logger, job.Id);
+        }
+        catch (OperationCanceledException) when (jobCts.IsCancellationRequested)
         {
             job.Status    = JobStatus.Deleted;
             job.LastError = "Cancelled by request";
-            await storage.UpdateAsync(job, CancellationToken.None);
-            LogJobCancelled(logger, job.Id);
+            if (await SaveOutcomeAsync(job, leaseLost.Token)) LogJobCancelled(logger, job.Id);
         }
         catch (Exception ex)
         {
@@ -130,7 +180,7 @@ public sealed partial class BackgroundJobServerHostedService(
             if (job.RetryCount > job.MaxRetries)
             {
                 job.Status = JobStatus.DeadLetter;
-                await storage.MoveToDeadLetterAsync(job, CancellationToken.None);
+                if (!await SaveOutcomeAsync(job, leaseLost.Token)) return;
                 JobDiagnostics.JobsDeadLettered.Add(1);
                 LogJobDeadLettered(logger, ex, job.Id, job.RetryCount);
             }
@@ -138,26 +188,36 @@ public sealed partial class BackgroundJobServerHostedService(
             {
                 job.Status      = JobStatus.AwaitingRetry;
                 job.ScheduledAt = DateTimeOffset.UtcNow + RetryBackoffCalculator.GetDelay(job.RetryCount);
-                await storage.UpdateAsync(job, CancellationToken.None);
+                if (!await SaveOutcomeAsync(job, leaseLost.Token)) return;
                 LogJobRetrying(logger, ex, job.Id, job.RetryCount, job.MaxRetries, job.ScheduledAt);
             }
         }
         finally
         {
-            heartbeatCts.Cancel();
-            await heartbeat;
+            await heartbeatCts.CancelAsync();
+            await heartbeat; // never throws: the heartbeat handles its own errors
 
             sw.Stop();
             JobDiagnostics.JobDuration.Record(sw.Elapsed.TotalMilliseconds);
             cancellations.Unregister(job.Id);
-            queueLimiter.Release();
-            GlobalLimiter.Release();
         }
     }
 
+    // Writes the job's state under this worker's claim. Returns false, and writes nothing, when the lease
+    // was lost: either the heartbeat noticed, or the fenced write found another worker's claim.
+    private async Task<bool> SaveOutcomeAsync(JobRecord job, CancellationToken leaseLost)
+    {
+        var saved = !leaseLost.IsCancellationRequested && (job.Status == JobStatus.DeadLetter
+            ? await storage.MoveToDeadLetterAsync(job, CancellationToken.None)
+            : await storage.UpdateAsync(job, CancellationToken.None));
+        if (!saved) LogOutcomeDiscarded(logger, job.Id);
+        return saved;
+    }
+
     // Renews this job's lease every third of the lease duration until cancelled.
-    // If a renewal is refused, another worker has re-claimed the job; we stop renewing and log it.
-    private async Task RenewLeaseWhileRunningAsync(string jobId, CancellationToken ct)
+    // A failed renewal (for example the database is down) is logged and retried on the next tick.
+    // A refused renewal means another worker re-claimed the job: cancel this attempt and stop.
+    private async Task RenewLeaseWhileRunningAsync(JobRecord job, CancellationTokenSource leaseLost, CancellationToken ct)
     {
         var period = TimeSpan.FromTicks(Math.Max(TimeSpan.FromMilliseconds(1).Ticks, _opts.LeaseDuration.Ticks / 3));
         using var timer = new PeriodicTimer(period);
@@ -165,9 +225,21 @@ public sealed partial class BackgroundJobServerHostedService(
         {
             while (await timer.WaitForNextTickAsync(ct))
             {
-                if (!await storage.RenewLeaseAsync(jobId, _opts.ServerId, _opts.LeaseDuration, CancellationToken.None))
+                bool renewed;
+                try
                 {
-                    LogLeaseLost(logger, jobId);
+                    renewed = await storage.RenewLeaseAsync(job, _opts.LeaseDuration, CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    LogHeartbeatFailed(logger, ex, job.Id);
+                    continue;
+                }
+
+                if (!renewed)
+                {
+                    LogLeaseLost(logger, job.Id);
+                    await leaseLost.CancelAsync();
                     return;
                 }
             }
@@ -189,11 +261,7 @@ public sealed partial class BackgroundJobServerHostedService(
             var tz   = TimeZoneInfo.FindSystemTimeZoneById(def.TimeZoneId);
             var next = cron.GetNextOccurrence(now, tz) ?? now.AddMinutes(1);
 
-            // Claim the run first. With several servers polling, only the one whose update matches
-            // creates the job; the others see it is no longer due and skip it.
-            if (!await storage.TryClaimRecurringRunAsync(def.Id, now, next, stoppingToken)) continue;
-
-            await storage.CreateAsync(new JobRecord
+            var job = new JobRecord
             {
                 TypeName           = def.TypeName,
                 MethodName         = def.MethodName,
@@ -202,7 +270,11 @@ public sealed partial class BackgroundJobServerHostedService(
                 Queue              = def.Queue,
                 RecurringJobId     = def.Id,
                 ScheduledAt        = now
-            }, stoppingToken);
+            };
+
+            // Claim the run and create its job in one atomic step. With several servers polling, only one
+            // wins; the others see it is no longer due and skip it. If the insert fails, the run stays due.
+            if (!await storage.TryClaimRecurringRunAsync(def.Id, now, next, job, stoppingToken)) continue;
 
             LogRecurringTriggered(logger, def.Id, next);
         }
@@ -226,8 +298,20 @@ public sealed partial class BackgroundJobServerHostedService(
     [LoggerMessage(Level = LogLevel.Warning, Message = "Job {JobId} failed (attempt {Retry}/{Max}), retrying at {At}")]
     private static partial void LogJobRetrying(ILogger logger, Exception exception, string jobId, int retry, int max, DateTimeOffset at);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Lease for job {JobId} was re-claimed by another worker; stopping heartbeat")]
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Lease for job {JobId} was re-claimed by another worker; cancelling this attempt")]
     private static partial void LogLeaseLost(ILogger logger, string jobId);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Lease renewal for job {JobId} failed; retrying on the next heartbeat")]
+    private static partial void LogHeartbeatFailed(ILogger logger, Exception exception, string jobId);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Job {JobId} lost its lease; this worker's result was not saved")]
+    private static partial void LogOutcomeDiscarded(ILogger logger, string jobId);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Job {JobId} released on shutdown; it will run again without counting an attempt")]
+    private static partial void LogJobReleased(ILogger logger, string jobId);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Could not save the state of job {JobId}; its lease will expire and it will be re-claimed")]
+    private static partial void LogAttemptError(ILogger logger, Exception exception, string jobId);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Recurring job {JobId} triggered, next at {Next}")]
     private static partial void LogRecurringTriggered(ILogger logger, string jobId, DateTimeOffset next);

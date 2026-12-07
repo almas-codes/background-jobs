@@ -59,6 +59,12 @@ public sealed class JobRecord
 
     /// <summary>When the current lease ends. After this time another worker may re-claim the job.</summary>
     public DateTimeOffset? LeaseExpiresAt { get; set; }
+
+    /// <summary>
+    /// Fencing token of the current claim, new on every claim. A write that carries an old token is refused,
+    /// so a worker that lost its lease cannot overwrite the job. <c>null</c> marks an unfenced (admin) write.
+    /// </summary>
+    public Guid? LeaseToken { get; set; }
 }
 
 /// <summary>Serialized form of a call expression: type, method, parameter types and JSON arguments.</summary>

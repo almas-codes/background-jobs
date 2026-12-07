@@ -20,8 +20,12 @@ CREATE TABLE IF NOT EXISTS background_jobs (
     recurring_job_id       TEXT,
     idempotency_key        TEXT UNIQUE,
     claimed_by             TEXT,
-    lease_expires_at       TIMESTAMPTZ
+    lease_expires_at       TIMESTAMPTZ,
+    lease_token            UUID
 );
+
+-- Fencing token, new on every claim (for tables created before the column existed).
+ALTER TABLE background_jobs ADD COLUMN IF NOT EXISTS lease_token UUID;
 
 -- Partial index for due work (status 0 = Scheduled, 4 = AwaitingRetry).
 -- Only indexes rows the worker actually cares about, so polling stays fast

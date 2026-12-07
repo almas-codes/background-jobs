@@ -22,7 +22,7 @@ retries with backoff, idempotency keys, dead-lettering, cooperative cancellation
 | `src/BackgroundJobs.Storage.PostgreSQL/` | `PostgreSqlJobStorage` (raw Npgsql, `FOR UPDATE SKIP LOCKED`) + `UsePostgreSql()`; `schema.sql` must be applied manually. |
 | `src/BackgroundJobs.Dashboard/` | `MapBackgroundJobsDashboard()` Minimal API endpoints + inline HTML page. |
 | `samples/BackgroundJobs.Sample.WebApi/` | Runnable demo app (InMemory storage, dashboard at `/jobs`, sample jobs in `Jobs/`). |
-| `tests/BackgroundJobs.Tests/` | xUnit tests: `InMemoryStorageTests` (store rules), `StoreContract` run by `InMemoryLeaseReclaimTests` and `PostgreSqlLeaseReclaimTests`, `PostgreSqlSchemaTests`, `WorkerStartupTests` (DI, server id, end-to-end worker run). `PostgreSqlTestDatabase` creates and drops a throwaway DB. |
+| `tests/BackgroundJobs.Tests/` | xUnit tests: `InMemoryStorageTests` (store rules), `StoreContract` run by `InMemoryLeaseReclaimTests` and `PostgreSqlLeaseReclaimTests`, `PostgreSqlSchemaTests`, `WorkerStartupTests` (DI, server id, end-to-end worker run), `WorkerFailureTests` (heartbeat failure, lost lease, shutdown; `HookedStorage` wraps the in-memory store to fake renewal results). `PostgreSqlTestDatabase` creates and drops a throwaway DB. |
 
 Dependency direction: `Abstractions` <- `Core` <- `Storage.*`; `Dashboard` -> `Abstractions` only;
 `Sample` -> Core, both storages, Dashboard; `Tests` -> Core, Storage.InMemory. `Abstractions` must not depend on `Core`.
@@ -32,7 +32,7 @@ Note: the PostgreSQL folder is `BackgroundJobs.Storage.PostgreSQL` but the cspro
 
 ## Commands (run from repo root)
 - Build: `dotnet build BackgroundJobs.slnx` (verified: 0 errors, 0 warnings; was 184 before the warning cleanup).
-- Test: `dotnet test BackgroundJobs.slnx` (verified: 30/30 pass; PostgreSQL tests pass vacuously without `BACKGROUNDJOBS_PG_ADMIN`).
+- Test: `dotnet test BackgroundJobs.slnx` (verified: 44/44 pass, with and without PostgreSQL; PostgreSQL tests pass vacuously without `BACKGROUNDJOBS_PG_ADMIN`).
 - PostgreSQL tests: set `BACKGROUNDJOBS_PG_ADMIN` to an admin connection string (never write the password into a file);
   exclude them with `--filter "Category!=PostgreSQL"`.
 - Single test: `dotnet test tests/BackgroundJobs.Tests --filter "FullyQualifiedName~IdempotencyKey"`.
@@ -52,18 +52,27 @@ Note: the PostgreSQL folder is `BackgroundJobs.Storage.PostgreSQL` but the cspro
    runs `DispatchDueJobsAsync` then `ProcessRecurringJobsAsync`.
 3. Claim: `IJobStorage.ClaimDueJobsAsync(queues, batchSize, serverId, lease)` must be atomic; it returns jobs that are either
    `Scheduled`/`AwaitingRetry` with `ScheduledAt <= now`, or `Processing` with `LeaseExpiresAt <= now` (re-claim of orphans).
-   Claimed jobs are marked `Processing`, `ClaimedBy = serverId`, `LeaseExpiresAt = now + lease`; ordered priority desc, `ScheduledAt`.
+   Claimed jobs are marked `Processing`, `ClaimedBy = serverId`, `LeaseExpiresAt = now + lease`, and get a new
+   `LeaseToken` (GUID); ordered priority desc, `ScheduledAt`.
+   Fencing: `UpdateAsync`, `MoveToDeadLetterAsync` and `RenewLeaseAsync` take the claimed `JobRecord` and apply only while the
+   row is still `Processing` with the same `ClaimedBy` + `LeaseToken`; they return `false` otherwise. A record with
+   `LeaseToken = null` is an unfenced admin write (`Requeue` clears the token for this).
 4. Dispatch: a global `SemaphoreSlim(WorkerCount)` plus per-queue semaphores (`QueueConcurrencyLimits`) gate execution;
-   jobs run fire-and-forget (`_ = ExecuteJobAsync(...)`). A claimed job with no free slot is released back to `Scheduled`.
-   While a job runs, `RenewLeaseWhileRunningAsync` calls `IJobStorage.RenewLeaseAsync` every `LeaseDuration / 3`; if renewal
-   is refused (another worker re-claimed the job) it logs and stops renewing.
+   jobs run fire-and-forget (`_ = ExecuteJobAsync(...)`), which releases both slots in its own `finally` and logs any
+   storage error. A claimed job with no free slot is released back to `Scheduled`.
+   While a job runs (`RunAttemptAsync`), `RenewLeaseWhileRunningAsync` calls `IJobStorage.RenewLeaseAsync` every
+   `LeaseDuration / 3`. A renewal that throws is logged and retried next tick. A refused renewal (another worker re-claimed
+   the job) cancels the job's token and its outcome is not written (`SaveOutcomeAsync`).
 5. Execute: `JobActivator` creates a DI scope, resolves the type via `ActivatorUtilities.GetServiceOrCreateInstance`, finds
    the method by name + parameter types, deserializes args, injects the live `CancellationToken`, awaits the `Task`.
 6. Outcome: success -> `Succeeded`; cancelled via `IJobClient.Cancel` (`JobCancellationRegistry`) -> `Deleted`;
    exception -> `RetryCount++`, then `AwaitingRetry` with `RetryBackoffCalculator.GetDelay` (2^n s, cap 10 min, +0-30% jitter),
-   or `MoveToDeadLetterAsync` once `RetryCount > MaxRetries` (default 3).
+   or `MoveToDeadLetterAsync` once `RetryCount > MaxRetries` (default 3). Server shutdown -> released to `Scheduled` with
+   no `RetryCount` change; `StopAsync` then waits for running jobs (by taking every global slot), bounded by the host token.
 7. Recurring: `RecurringJobManager.AddOrUpdate` stores a `RecurringJobDefinition` (Cronos, `CronFormat.Standard`, TZ id);
-   the worker creates a `JobRecord` for each due definition and advances `NextRunAt`.
+   an upsert keeps the stored `NextRunAt` unless the cron expression or time zone changed. The worker builds a `JobRecord`
+   for each due definition and calls `TryClaimRecurringRunAsync(id, now, next, job)`, which claims the run and inserts the
+   job atomically (PostgreSQL: one `WITH ... UPDATE ... INSERT` statement; in-memory: under the lock).
 8. Telemetry: `JobDiagnostics` (`SourceName = "BackgroundJobs"`) exposes an `ActivitySource` (`job.execute`) and
    counters `background_jobs.enqueued|succeeded|failed|dead_lettered` + histogram `background_jobs.duration_ms`.
 
@@ -90,7 +99,8 @@ DI (`ServiceCollectionExtensions.AddBackgroundJobs`): singletons for `JobActivat
 - New job type (sample): add a class to `samples/BackgroundJobs.Sample.WebApi/Jobs/`, register `AddScoped<T>()` in
   `Program.cs`, enqueue via `IJobClient` from an endpoint.
 - New storage provider: new project `src/BackgroundJobs.Storage.<Name>/` referencing Abstractions + Core, implement all
-  14 `IJobStorage` members (claim must be atomic and re-claim expired leases; `RenewLeaseAsync` must refuse a non-owner),
+  14 `IJobStorage` members (claim must be atomic, re-claim expired leases and issue a new lease token; renewal and status
+  writes must be fenced on `ClaimedBy` + `LeaseToken`; the recurring claim must insert its job in the same step),
   add `Use<Name>()` extension, add to `BackgroundJobs.slnx`, and run the contract tests against it.
 - New column / JobRecord field: `src/BackgroundJobs.Abstractions/JobRecord.cs`, then `InMemoryJobStorage`,
   `PostgreSqlJobStorage` (INSERT, `Map`, update SQL) and `schema.sql`.
@@ -100,12 +110,14 @@ DI (`ServiceCollectionExtensions.AddBackgroundJobs`): singletons for `JobActivat
 - New test: add `[Fact]` methods to `tests/BackgroundJobs.Tests/` (new file per area is fine).
 
 ## Known issues (observed, not fixed)
-- Execution is at-least-once: a worker that stalls past its lease can run alongside the re-claiming worker, and its final
-  `UpdateAsync` can overwrite the other's status. There is no fencing token.
+- Execution is at-least-once: a worker that stalls past its lease can run alongside the re-claiming worker until its next
+  renewal is refused. Its writes are fenced, but the job body may run twice.
+- In-memory idempotency ignores dead-lettered jobs; PostgreSQL does not.
 - A re-claim does not increment `RetryCount`, so a job that crashes its worker every time is re-run without limit.
 - `JobStatus.Failed` is never assigned.
 - PostgreSQL `Map` does not read `created_at`, `started_at`, `completed_at`, `recurring_job_id`, `idempotency_key`.
-- Not tested: Dashboard endpoints, recurring-job scheduling, and failure/dead-letter paths through the running worker.
+- Not tested: Dashboard endpoints, recurring scheduling through the running worker, and retry/dead-letter paths through
+  the running worker.
 
 ## Guardrails
 - Do not commit `bin/`, `obj/`, `.vs/`, `*.user` (all gitignored, including the untracked root `bin/` and `obj/`).
@@ -114,7 +126,9 @@ DI (`ServiceCollectionExtensions.AddBackgroundJobs`): singletons for `JobActivat
   enum ints are persisted in PostgreSQL and the dashboard JS indexes them by value.
 - Keep `schema.sql` in sync with `PostgreSqlJobStorage` SQL and with both partial indexes: `idx_bg_jobs_poll`
   (`WHERE status IN (0, 4)`, due work) and `idx_bg_jobs_lease` (`WHERE status = 1`, re-claim).
-- `TryClaimRecurringRunAsync` is the atomic claim for cron runs (the worker creates a job only after it wins the claim).
+- `TryClaimRecurringRunAsync` is the atomic claim for cron runs and inserts the run's job in the same step; never split them.
+- `InMemoryJobStorage` stores and returns copies and does everything under one lock; never hand out stored instances.
+- `schema.sql` adds `lease_token` with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` so existing databases upgrade by re-running it.
 - PostgreSQL `CreateAsync` returns the existing job id on an idempotency-key conflict (was returning a new unused id).
 - Adding an `IJobStorage` member is a breaking change for custom providers (`RenewLeaseAsync` was added this way).
 - Package changes this round: `Microsoft.Extensions.DependencyInjection` 9.0.0 added as a test-only reference (version in

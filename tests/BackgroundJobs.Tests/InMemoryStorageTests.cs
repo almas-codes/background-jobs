@@ -23,6 +23,24 @@ public class InMemoryStorageTests
         claimed[0].Status.Should().Be(JobStatus.Processing);
     }
 
+    /// <summary>
+    /// A worker changes its claimed record field by field before saving. The store hands out copies,
+    /// so another poller never sees the half-updated job and cannot run it again early.
+    /// </summary>
+    [Fact]
+    public async Task UnsavedChangesToAClaimedJobAreInvisibleToOtherPollers()
+    {
+        var storage = new InMemoryJobStorage();
+        var id = await storage.CreateAsync(TestJobs.Make(DateTimeOffset.UtcNow.AddSeconds(-1)));
+        var claimed = (await storage.ClaimDueJobsAsync(["default"], 10, "server-1", TimeSpan.FromMinutes(5)))[0];
+
+        claimed.Status = JobStatus.AwaitingRetry; // ScheduledAt (the backoff) not set yet
+        var second = await storage.ClaimDueJobsAsync(["default"], 10, "server-2", TimeSpan.FromMinutes(5));
+
+        second.Should().BeEmpty();
+        (await storage.GetAsync(id))!.Status.Should().Be(JobStatus.Processing);
+    }
+
     [Fact]
     public async Task ClaimDueJobsNeverReturnsSameJobTwice()
     {

@@ -55,10 +55,10 @@ public abstract class StoreContract
     {
         var storage = Store;
         if (storage is null) return;
-        var id = await storage.CreateAsync(TestJobs.Make(DateTimeOffset.UtcNow.AddSeconds(-1)));
-        await storage.ClaimDueJobsAsync(["default"], 10, "worker-a", ShortLease);
+        await storage.CreateAsync(TestJobs.Make(DateTimeOffset.UtcNow.AddSeconds(-1)));
+        var claim = (await storage.ClaimDueJobsAsync(["default"], 10, "worker-a", ShortLease))[0];
 
-        var renewed = await storage.RenewLeaseAsync(id, "worker-a", LongLease);
+        var renewed = await storage.RenewLeaseAsync(claim, LongLease);
         await Task.Delay(300); // past the original 100 ms lease
 
         var second = await storage.ClaimDueJobsAsync(["default"], 10, "worker-b", LongLease);
@@ -73,14 +73,115 @@ public abstract class StoreContract
     {
         var storage = Store;
         if (storage is null) return;
-        var id = await storage.CreateAsync(TestJobs.Make(DateTimeOffset.UtcNow.AddSeconds(-1)));
-        await storage.ClaimDueJobsAsync(["default"], 10, "worker-a", ShortLease);
+        await storage.CreateAsync(TestJobs.Make(DateTimeOffset.UtcNow.AddSeconds(-1)));
+        var claimA = (await storage.ClaimDueJobsAsync(["default"], 10, "worker-a", ShortLease))[0];
         await Task.Delay(300);
-        await storage.ClaimDueJobsAsync(["default"], 10, "worker-b", LongLease);
+        var claimB = (await storage.ClaimDueJobsAsync(["default"], 10, "worker-b", LongLease))[0];
 
-        (await storage.RenewLeaseAsync(id, "worker-a", LongLease)).Should().BeFalse("worker-a lost its lease");
-        (await storage.RenewLeaseAsync(id, "worker-b", LongLease)).Should().BeTrue("worker-b owns the job now");
+        (await storage.RenewLeaseAsync(claimA, LongLease)).Should().BeFalse("worker-a lost its lease");
+        (await storage.RenewLeaseAsync(claimB, LongLease)).Should().BeTrue("worker-b owns the job now");
     }
+
+    /// <summary>
+    /// Fencing: worker-a stalls past its lease, worker-b re-claims and finishes the job. worker-a's late
+    /// writes are refused and do not overwrite worker-b's result.
+    /// </summary>
+    [Fact]
+    public async Task WorkerThatLostItsLeaseCannotOverwriteTheJob()
+    {
+        var storage = Store;
+        if (storage is null) return;
+        var id = await storage.CreateAsync(TestJobs.Make(DateTimeOffset.UtcNow.AddSeconds(-1)));
+        var claimA = (await storage.ClaimDueJobsAsync(["default"], 10, "worker-a", ShortLease))[0];
+        await Task.Delay(300); // worker-a stalls; its lease runs out
+        var claimB = (await storage.ClaimDueJobsAsync(["default"], 10, "worker-b", LongLease))[0];
+
+        claimA.Status = JobStatus.AwaitingRetry;
+        claimA.RetryCount = 1;
+        var staleWrite = await storage.UpdateAsync(claimA);
+        claimB.Status = JobStatus.Succeeded;
+        var ownerWrite = await storage.UpdateAsync(claimB);
+        var staleDeadLetter = await storage.MoveToDeadLetterAsync(claimA);
+
+        claimB.LeaseToken.Should().NotBe(claimA.LeaseToken!.Value, "every claim gets a new token");
+        staleWrite.Should().BeFalse("worker-a no longer holds the lease");
+        ownerWrite.Should().BeTrue();
+        staleDeadLetter.Should().BeFalse();
+        var stored = await storage.GetAsync(id);
+        stored!.Status.Should().Be(JobStatus.Succeeded);
+        stored.RetryCount.Should().Be(0);
+    }
+
+    /// <summary>Two workers enqueue with the same idempotency key at once: one job is stored, both get its id.</summary>
+    [Fact]
+    public async Task ConcurrentEnqueueWithSameKeyCreatesOneJob()
+    {
+        var storage = Store;
+        if (storage is null) return;
+        var key = $"key-{Guid.NewGuid():N}";
+
+        var ids = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+            storage.CreateAsync(TestJobs.Make(DateTimeOffset.UtcNow.AddMinutes(10), idempotencyKey: key)))));
+
+        ids.Distinct().Should().ContainSingle("every caller must get the same job id");
+        (await storage.GetStatsAsync()).Scheduled.Should().Be(1);
+    }
+
+    /// <summary>If the recurring run's job cannot be created, the claim is undone and the run stays due.</summary>
+    [Fact]
+    public async Task RecurringClaimIsUndoneWhenJobCannotBeCreated()
+    {
+        var storage = Store;
+        if (storage is null) return;
+        await storage.UpsertRecurringJobAsync(Nightly(nextRunAt: null));
+        var existing = await storage.CreateAsync(TestJobs.Make(DateTimeOffset.UtcNow.AddMinutes(10)));
+        var clash = TestJobs.Make(DateTimeOffset.UtcNow, id: existing); // same id: the insert must fail
+        var now = DateTimeOffset.UtcNow;
+
+        var act = () => storage.TryClaimRecurringRunAsync("nightly", now, now.AddDays(1), clash);
+
+        await act.Should().ThrowAsync<Exception>();
+        (await storage.GetDueRecurringJobsAsync(now)).Should().ContainSingle(d => d.Id == "nightly");
+    }
+
+    /// <summary>Re-registering a recurring job with the same schedule (as every app start does) keeps a due run due.</summary>
+    [Fact]
+    public async Task ReRegisteringUnchangedScheduleKeepsDueRun()
+    {
+        var storage = Store;
+        if (storage is null) return;
+        var now = DateTimeOffset.UtcNow;
+        await storage.UpsertRecurringJobAsync(Nightly(nextRunAt: now.AddMinutes(-5)));
+
+        await storage.UpsertRecurringJobAsync(Nightly(nextRunAt: now.AddDays(1)));
+
+        (await storage.GetDueRecurringJobsAsync(now)).Should().ContainSingle(d => d.Id == "nightly");
+    }
+
+    /// <summary>Changing the cron expression does take the new next run.</summary>
+    [Fact]
+    public async Task ChangingCronExpressionResetsNextRun()
+    {
+        var storage = Store;
+        if (storage is null) return;
+        var now = DateTimeOffset.UtcNow;
+        await storage.UpsertRecurringJobAsync(Nightly(nextRunAt: now.AddMinutes(-5)));
+
+        await storage.UpsertRecurringJobAsync(Nightly(nextRunAt: now.AddDays(1), cron: "0 3 * * *"));
+
+        (await storage.GetDueRecurringJobsAsync(now)).Should().BeEmpty();
+    }
+
+    private static RecurringJobDefinition Nightly(DateTimeOffset? nextRunAt, string cron = "0 2 * * *") => new()
+    {
+        Id                 = "nightly",
+        TypeName           = typeof(object).AssemblyQualifiedName!,
+        MethodName         = "ToString",
+        ParameterTypeNames = [],
+        ArgumentsJson      = "[]",
+        CronExpression     = cron,
+        NextRunAt          = nextRunAt
+    };
 
     /// <summary>Finished jobs are never re-claimed, even if an old lease timestamp is still in the past.</summary>
     [Fact]
@@ -137,21 +238,14 @@ public abstract class StoreContract
     {
         var storage = Store;
         if (storage is null) return;
-        await storage.UpsertRecurringJobAsync(new RecurringJobDefinition
-        {
-            Id                 = "nightly",
-            TypeName           = typeof(object).AssemblyQualifiedName!,
-            MethodName         = "ToString",
-            ParameterTypeNames = [],
-            ArgumentsJson      = "[]",
-            CronExpression     = "0 2 * * *"
-        });
+        await storage.UpsertRecurringJobAsync(Nightly(nextRunAt: null));
         var now  = DateTimeOffset.UtcNow;
         var next = now.AddDays(1);
 
         var results = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ =>
-            storage.TryClaimRecurringRunAsync("nightly", now, next)));
+            storage.TryClaimRecurringRunAsync("nightly", now, next, TestJobs.Make(now.AddMinutes(10)))));
 
         results.Count(won => won).Should().Be(1);
+        (await storage.GetStatsAsync()).Scheduled.Should().Be(1, "only the winner creates a job");
     }
 }

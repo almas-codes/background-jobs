@@ -51,6 +51,7 @@ public sealed class BackgroundJobClient(IJobStorage storage, JobCancellationRegi
         job.Status      = JobStatus.Scheduled;
         job.ScheduledAt = DateTimeOffset.UtcNow;
         job.RetryCount  = 0;
+        job.LeaseToken  = null; // an admin write, not fenced on any worker's claim
         storage.UpdateAsync(job).GetAwaiter().GetResult();
         return true;
     }
