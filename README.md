@@ -32,6 +32,38 @@ Not included: other databases (SQL Server, MySQL, Redis), transactional enqueue,
 - **The store contract is the only extension point.** [`IJobStorage`](src/BackgroundJobs.Abstractions/IJobStorage.cs) has 14 members. Claiming is atomic and expired leases are re-claimed; everything else is shared code.
 - **No magic.** Jobs are plain classes with an `async Task` method, resolved from dependency injection. There are no attributes, base types, or code generation.
 
+## Why it's the right choice to learn from
+
+- **The runner is five small library projects.** Abstractions, Core, two storage providers, and the dashboard. You learn how the pieces of a job queue connect without tracing through a large framework.
+- **Each concept has one home.** The [Concepts](#concepts) table names the file for each idea, such as the lease or the retry. You learn to follow one idea from its definition to its code.
+- **Lease re-claim is tested with two workers.** `ExpiredLeaseIsReclaimedByAnotherWorker` in [StoreContract.cs](tests/BackgroundJobs.Tests/StoreContract.cs) lets worker A claim a job, lets its lease expire, and has worker B take it over. The same test runs against the in-memory store, and against PostgreSQL when `BACKGROUNDJOBS_PG_ADMIN` is set. You learn what crash recovery looks like in a test.
+- **One interface, two stores.** [`IJobStorage`](src/BackgroundJobs.Abstractions/IJobStorage.cs) has 14 members, and the in-memory and PostgreSQL stores both implement it and run the same contract tests. You learn where shared logic ends and storage-specific code begins.
+- **A fencing token stops a stalled worker.** Each claim gets a new `LeaseToken`, and status and renewal writes apply only while the token still matches. `WorkerThatLostItsLeaseCannotOverwriteTheJob` in [StoreContract.cs](tests/BackgroundJobs.Tests/StoreContract.cs) has worker A stall past its lease, worker B finish the job, and worker A's late write get refused. You learn why a lease alone is not enough.
+
+## How it compares
+
+| Option | What it is | Pick it instead when |
+|---|---|---|
+| [DotnetJobKit](https://github.com/almas-codes/DotnetJobKit) | The production-oriented library from the same author. MIT licensed, with transactional enqueue and more storage providers. This repository is its teaching version. | You want this same model in production, or you need transactional enqueue or a storage provider this repository does not have. |
+| [Hangfire](https://www.hangfire.io/) | A widely used background job library for .NET with several storage providers (SQL Server among them), a built-in dashboard, and batches and continuations. Its core is free, and some features require a paid plan. | You want a mature library with a full dashboard, a larger set of storage options, and a long track record in production. |
+| [Quartz.NET](https://www.quartz-scheduler.net/) | A port of the Quartz job scheduler. It focuses on scheduling: triggers, cron expressions, and calendars, with in-memory or database-backed job stores. | Your main need is complex schedules, such as misfire rules and calendar exclusions, more than a queue of one-off jobs enqueued from code. |
+
+This repository is not production-hardened. It has no SQL Server storage, no transactional enqueue, and no dashboard authentication, and its dashboard is a single minimal page without authentication. Its value is that you can read all of it.
+
+## Key facts
+
+| | |
+|---|---|
+| .NET version | .NET 10 (`net10.0`) |
+| Tests | 48 passing (`dotnet test BackgroundJobs.slnx`). The PostgreSQL tests pass without checking anything unless `BACKGROUNDJOBS_PG_ADMIN` is set |
+| License | MIT, see [LICENSE](LICENSE) |
+
+## Who it is for
+
+- **Students** learning how job queues work, with leases, retries, and at-least-once execution each in code they can read and run.
+- **Developers** who want to understand what a job runner does before they depend on one.
+- **Teams prototyping** background work who want a small, working runner, and who plan to move to a larger one such as DotnetJobKit or Hangfire once their requirements are clear.
+
 ## Quick start
 
 Clone the repository, then run the sample (it uses in-memory storage and needs no database):
