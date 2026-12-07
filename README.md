@@ -227,7 +227,7 @@ Known gaps, in rough priority order:
 
 ## License
 
-There is no license file in this repository yet, so the code is not licensed for reuse. Add a `LICENSE` file before accepting outside use.
+MIT. See [LICENSE](LICENSE).
 
 ---
 
